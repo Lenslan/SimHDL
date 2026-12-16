@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use crate::diag::{Diagnostic, DiagnosticBag};
 use crate::elaborate::types::FieldDir;
 use crate::ir::{
-    DesignIr, ExprIr, ExprIrKind, LValueIr, MatchPatIr, ModuleIr, SignalKind, StmtIr,
+    DesignIr, ExprIr, ExprIrKind, InstConnRhs, LValueIr, MatchPatIr, ModuleIr, SignalKind, StmtIr,
 };
 use crate::span::Span;
 
@@ -236,24 +236,32 @@ fn build_module_comb_graph(
         let Some(child_summary) = summaries.get(&inst.module_name) else {
             continue;
         };
-        let mut in_conns: HashMap<&str, (&str, Span)> = HashMap::new();
+        let mut in_conns: HashMap<&str, Vec<CombNode>> = HashMap::new();
         let mut out_conns: HashMap<&str, (&str, Span)> = HashMap::new();
         for conn in &inst.connections {
             match conn.dir {
                 FieldDir::In => {
-                    in_conns.insert(conn.port_name.as_str(), (conn.signal.as_str(), conn.span));
+                    let mut reads = Vec::new();
+                    match &conn.rhs {
+                        InstConnRhs::Signal(s) => reads.push(CombNode::Whole(s.clone())),
+                        InstConnRhs::Expr(e) => collect_expr_reads(e, &mut reads),
+                    }
+                    reads.retain(|r| !reg_signals.contains(r.signal_name()));
+                    in_conns.insert(conn.port_name.as_str(), reads);
                 }
                 FieldDir::Out => {
-                    out_conns.insert(conn.port_name.as_str(), (conn.signal.as_str(), conn.span));
+                    if let Some(sig) = conn.as_signal() {
+                        out_conns.insert(conn.port_name.as_str(), (sig, conn.span));
+                    }
                 }
             }
         }
 
         for (child_in, child_outs) in child_summary {
-            let Some(&(src_sig, _)) = in_conns.get(child_in.as_str()) else {
+            let Some(src_reads) = in_conns.get(child_in.as_str()) else {
                 continue;
             };
-            if reg_signals.contains(src_sig) {
+            if src_reads.is_empty() {
                 continue;
             }
             for child_out in child_outs {
@@ -265,7 +273,7 @@ fn build_module_comb_graph(
                 }
                 records.push(WriteRecord {
                     dst: CombNode::Whole(dst_sig.to_string()),
-                    reads: vec![CombNode::Whole(src_sig.to_string())],
+                    reads: src_reads.clone(),
                     span: out_span,
                 });
             }
@@ -399,7 +407,10 @@ fn collect_lvalue_index_reads(lv: &LValueIr, out: &mut Vec<CombNode>) {
 
 fn collect_expr_reads(expr: &ExprIr, out: &mut Vec<CombNode>) {
     match &expr.kind {
-        ExprIrKind::Lit { .. } | ExprIrKind::BoolLit(_) | ExprIrKind::EnumLit { .. } => {}
+        ExprIrKind::Lit { .. }
+        | ExprIrKind::BoolLit(_)
+        | ExprIrKind::EnumLit { .. }
+        | ExprIrKind::ParamRef { .. } => {}
         ExprIrKind::Signal(name) => out.push(CombNode::Whole(name.clone())),
         ExprIrKind::Index { signal, idx, .. } => match &idx.kind {
             ExprIrKind::Lit { value, .. } => out.push(CombNode::Elem(signal.clone(), *value)),

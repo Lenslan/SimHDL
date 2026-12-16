@@ -85,6 +85,32 @@ fn assert_verilog_invariants(file_name: &str, v: &str) {
     );
 }
 
+/// Verifies Item 7: all module-level `wire` / `reg` declarations appear BEFORE
+/// the first `// Area:` banner, `assign`, or `always` block.
+fn assert_signals_declared_at_top(file_name: &str, v: &str) {
+    let body = v
+        .split(");\n")
+        .nth(1)
+        .unwrap_or_else(|| panic!("{file_name}: missing module body after port list"));
+
+    let mut seen_logic = false;
+    for (idx, line) in body.lines().enumerate() {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("// Area:")
+            || trimmed.starts_with("assign ")
+            || trimmed.starts_with("always ")
+        {
+            seen_logic = true;
+        }
+        if seen_logic && (trimmed.starts_with("wire ") || trimmed.starts_with("reg ")) {
+            panic!(
+                "{file_name}: signal declaration found after logic on body line {}: {line}",
+                idx + 1
+            );
+        }
+    }
+}
+
 fn compile_example_clean(rel_name: &str) -> simhdl::ir::DesignIr {
     let path = examples_dir().join(rel_name);
     let res = compile_file(&path, &CompileOptions::default());
@@ -119,8 +145,8 @@ module WarnMod(
     q2:    out UInt<8>,
 ) {
     domain sys(clk, rst_n);
-    reg r_rst: UInt<8> init(0);
-    reg r_raw: UInt<8>;
+    r_rst: UInt<8> init(0);
+    r_raw: UInt<8> asReg();
     area mixed {
         r_rst = d;
         r_raw = d;
@@ -179,6 +205,32 @@ module Second(a: in UInt<8>, y: out UInt<8>) { y = a; }
 // =============================================================================
 
 #[test]
+fn all_examples_use_keyword_free_signal_declarations() {
+    let examples = [
+        "acc_counter.shdl",
+        "fir_config.shdl",
+        "fsm_ctrl.shdl",
+        "cdc_sync.shdl",
+        "hierarchy_top.shdl",
+        "reg_file.shdl",
+        "handshake.shdl",
+    ];
+    for ex in examples {
+        let src = fs::read_to_string(examples_dir().join(ex)).expect("read example");
+        assert_eq!(
+            count_verilog_keyword(&src, "wire"),
+            0,
+            "{ex}: found legacy `wire` keyword in example source"
+        );
+        assert_eq!(
+            count_verilog_keyword(&src, "reg"),
+            0,
+            "{ex}: found legacy `reg` keyword in example source"
+        );
+    }
+}
+
+#[test]
 fn golden_acc_counter() {
     let design = compile_example_clean("acc_counter.shdl");
     assert_eq!(design.top, "AccCounter");
@@ -187,24 +239,34 @@ fn golden_acc_counter() {
     let (fname, v) = &files[0];
     assert_eq!(fname, "AccCounter.v");
     assert_verilog_invariants(fname, v);
+    assert_signals_declared_at_top(fname, v);
 
-    // Preserved Chinese comments
-    assert!(v.contains("// 参数化握手累加计数器模块\nmodule AccCounter ("));
-    assert!(v.contains("// 系统时钟\n"));
-    assert!(v.contains("// 使能有效时执行回绕清零或累加\n"));
-    assert!(v.contains("// 握手有效标志控制\n"));
+    // Item 5: Verilog `parameter` list preserved on module header
+    assert!(
+        v.contains(
+            "// 参数化握手累加计数器模块\nmodule AccCounter #(\n    parameter WIDTH   = 8,\n    parameter MAX_VAL = 100\n) ("
+        ),
+        "expected parameterized AccCounter header, got:\n{v}"
+    );
 
-    // Column-aligned ports
-    assert!(v.contains("    input  wire       clk,\n"));
-    assert!(v.contains("    input  wire       rst_n,\n"));
-    assert!(v.contains("    input  wire       en,\n"));
-    assert!(v.contains("    input  wire [7:0] din,\n"));
-    assert!(v.contains("    output wire       tx_valid,\n"));
-    assert!(v.contains("    input  wire       tx_ready,\n"));
-    assert!(v.contains("    output wire [7:0] tx_data\n);"));
+    // Item 1: Same-line trailing comments stay on the exact same line as ports and signals
+    assert!(v.contains("    input  wire             clk,      // 系统时钟\n"));
+    assert!(v.contains("    input  wire             rst_n,    // 异步低有效复位\n"));
+    assert!(v.contains("    input  wire             en,       // 累加使能信号\n"));
+    assert!(v.contains("    input  wire [WIDTH-1:0] din,      // 输入增量数据\n"));
+    assert!(v.contains("    output wire             tx_valid, // 下游握手输出接口\n"));
+    assert!(v.contains("    input  wire             tx_ready,\n"));
+    assert!(v.contains("    output wire [WIDTH-1:0] tx_data\n);"));
 
-    // Named area banner
+    // Item 7 & 8: All signals (including area-local inferred `acc_ctrl_is_max`) declared at top
+    assert!(v.contains("    reg  [WIDTH-1:0] acc;     // 累加值寄存器\n"));
+    assert!(v.contains("    reg              valid_q; // 输出数据有效标志\n"));
+    assert!(v.contains("    wire             acc_ctrl_is_max;\n"));
+
+    // Named area banner and preserved comments
     assert!(v.contains("    // Area: acc_ctrl — 累加器主控逻辑\n"));
+    assert!(v.contains("    assign acc_ctrl_is_max = acc == MAX_VAL;\n"));
+    assert!(v.contains("// 使能有效时执行回绕清零或累加\n"));
 
     // Exactly 2 `always @(posedge clk or negedge rst_n)` blocks with isolated resets
     assert_eq!(
@@ -216,10 +278,20 @@ fn golden_acc_counter() {
         .skip(1)
         .collect();
     assert_eq!(blocks.len(), 2);
-    assert!(blocks[0].contains("acc <= 8'd0;"));
+    assert!(blocks[0].contains("acc <= {WIDTH{1'b0}};"));
+    assert!(blocks[0].contains("acc <= acc + din;"));
     assert!(!blocks[0].contains("valid_q <= 1'b0;"));
+
+    // Item 12: `valid_q.setWhen(en); valid_q.clearWhen(tx.ready);` emits clean sequential `if`s
     assert!(blocks[1].contains("valid_q <= 1'b0;"));
-    assert!(!blocks[1].contains("acc <= 8'd0;"));
+    assert!(!blocks[1].contains("acc <="));
+    assert!(
+        blocks[1].contains(
+            "            if (en) begin\n                valid_q <= 1'b1;\n            end\n            if (tx_ready) begin\n                valid_q <= 1'b0;\n            end\n"
+        ),
+        "expected sequential setWhen/clearWhen block, got:\n{}",
+        blocks[1]
+    );
 
     // Continuous assigns
     assert!(v.contains("    assign tx_valid = valid_q;\n"));
@@ -235,18 +307,23 @@ fn golden_fir_config() {
     let (fname, v) = &files[0];
     assert_eq!(fname, "FirTapBank.v");
     assert_verilog_invariants(fname, v);
+    assert_signals_declared_at_top(fname, v);
 
-    // Preserved source comments
+    // Preserved source comments & same-line trailing port comments
     assert!(v.contains("// 参数化有符号 FIR 抽头运算单元\nmodule FirTapBank ("));
-    assert!(v.contains("// 抽头乘法与符号位扩展\n"));
-
-    // Signed port and signal declarations
-    assert!(v.contains("    input  wire signed [7:0]  din_0,\n"));
+    assert!(v.contains("    input  wire               clk,     // 系统时钟\n"));
+    assert!(v.contains("    input  wire               rst_n,   // 异步低有效复位\n"));
+    assert!(v.contains("    input  wire signed [7:0]  din_0,   // 各抽头有符号输入样本\n"));
     assert!(v.contains("    input  wire signed [7:0]  din_3,\n"));
-    assert!(v.contains("    output wire signed [15:0] dout,\n"));
-    assert!(v.contains("    output wire signed [17:0] acc_full\n);"));
+    assert!(v.contains("    output wire signed [15:0] dout,    // 舍入后的滤波输出\n"));
+    assert!(v.contains("    output wire signed [19:0] acc_full // 全精度符号扩展累加结果\n);"));
+
+    // Item 7 & 8 & 9: All signals declared at top with inferred W+1 widths (18 -> 19 -> 20)
     assert!(v.contains("    wire signed [17:0] tap_ext [0:3];\n"));
-    assert!(v.contains("    reg  signed [17:0] pipe_sum;\n"));
+    assert!(v.contains("    reg  signed [19:0] pipe_sum; // 输出流水线寄存器\n"));
+    assert!(v.contains("    wire signed [18:0] sum_lo;\n"));
+    assert!(v.contains("    wire signed [18:0] sum_hi;\n"));
+    assert!(v.contains("    wire signed [19:0] acc_sum;\n"));
 
     // 4 unrolled tap areas driven by fir_cfg.json
     for i in 0..4 {
@@ -262,16 +339,19 @@ fn golden_fir_config() {
     assert!(v.contains("    assign tap_2_coeff = 8'sd19;\n"));
     assert!(v.contains("    assign tap_3_coeff = -8'sd7;\n"));
 
-    // Sign extension & truncation
+    // Item 6: Auto sign extension via `.resize(18)` on SInt<16>
     assert!(v.contains("    assign tap_ext[0] = $signed({{2{tap_0_prod[15]}}, tap_0_prod});\n"));
-    assert!(v.contains("    assign dout = $signed(pipe_sum[15:0]);\n"));
+
+    // Item 10: `.round(16)` helper function emitted and invoked
+    assert!(v.contains("    function signed [15:0] round_s_20_16;\n"));
+    assert!(v.contains("    assign dout = round_s_20_16(pipe_sum);\n"));
 
     // Optional pipeline register enabled by `gen if cfg.enable_pipe`
     assert_eq!(
         v.matches("always @(posedge clk or negedge rst_n)").count(),
         1
     );
-    assert!(v.contains("pipe_sum <= 18'sd0;"));
+    assert!(v.contains("pipe_sum <= 20'sd0;"));
     assert!(v.contains("pipe_sum <= acc_sum;"));
 }
 
@@ -284,9 +364,11 @@ fn golden_fsm_ctrl() {
     let (fname, v) = &files[0];
     assert_eq!(fname, "FsmCtrl.v");
     assert_verilog_invariants(fname, v);
+    assert_signals_declared_at_top(fname, v);
 
-    // Preserved source comments
+    // Preserved source comments & trailing comments
     assert!(v.contains("// 数据流主控状态机\nmodule FsmCtrl ("));
+    assert!(v.contains("    input  wire clk,   // 系统时钟\n"));
     assert!(v.contains("// 控制器状态编码\n"));
 
     // Symbolic enum localparams
@@ -295,15 +377,19 @@ fn golden_fsm_ctrl() {
     assert!(v.contains("    localparam [1:0] FSM_STATE_DRAIN = 2'd2;\n"));
     assert!(v.contains("    localparam [1:0] FSM_STATE_DONE  = 2'd3;\n"));
 
-    // Separate state register and output logic areas
-    assert!(v.contains("    // Area: state_reg — 状态转移时序逻辑\n"));
+    // Keyword-free `state` and `next_state` declared at top
+    assert!(v.contains("    reg [1:0] state;      // 当前状态寄存器\n"));
+    assert!(v.contains("    reg [1:0] next_state; // 次态组合译码信号\n"));
+
+    // Separate next_state_logic and out_logic areas
+    assert!(v.contains("    // Area: next_state_logic — 状态转移组合逻辑\n"));
     assert!(v.contains("    // Area: out_logic — "));
 
     // Output ports driven by comb always block are declared `output reg`
-    assert!(v.contains("    output reg  busy,\n"));
-    assert!(v.contains("    output reg  flush,\n"));
-    assert!(v.contains("    output reg  done\n);"));
-    assert!(v.contains("    always @(*) begin\n"));
+    assert!(v.contains("    output reg  busy,  // 忙状态输出\n"));
+    assert!(v.contains("    output reg  flush, // 排空刷新输出\n"));
+    assert!(v.contains("    output reg  done   // 完成标志输出\n);"));
+    assert_eq!(v.matches("    always @(*) begin\n").count(), 2);
 
     // `case (state)` blocks reference symbolic FSM_STATE_* names and never raw numbers
     assert_eq!(v.matches("case (state)").count(), 2);
@@ -335,9 +421,11 @@ fn golden_cdc_sync() {
     let (fname, v) = &files[0];
     assert_eq!(fname, "CdcPulseSync.v");
     assert_verilog_invariants(fname, v);
+    assert_signals_declared_at_top(fname, v);
 
-    // Preserved source comments
+    // Preserved source comments & same-line trailing port comments
     assert!(v.contains("// 跨时钟域脉冲同步器\nmodule CdcPulseSync ("));
+    assert!(v.contains("    input  wire src_clk,   // 源时钟域时钟\n"));
     assert!(v.contains("// 第一级同步触发器（显式 cdc_sync 边界）\n"));
 
     // Separate source and destination clock-domain always blocks
@@ -349,13 +437,16 @@ fn golden_cdc_sync() {
     assert_eq!(
         v.matches("always @(posedge dst_clk or negedge dst_rst_n)")
             .count(),
-        3
+        2
     );
+
+    // Item 2: `sync_dly: Bool asReg();` emits resetless `always @(posedge dst_clk)`
+    assert_eq!(v.matches("always @(posedge dst_clk) begin").count(), 1);
+    assert!(v.contains("    always @(posedge dst_clk) begin\n        sync_dly <= sync_ff2;\n    end\n"));
 
     // 2-FF synchronizer chain + edge detect
     assert!(v.contains("sync_ff1 <= src_toggle;"));
     assert!(v.contains("sync_ff2 <= sync_ff1;"));
-    assert!(v.contains("sync_dly <= sync_ff2;"));
     assert!(v.contains("    assign dst_level = sync_ff2;\n"));
     assert!(v.contains("    assign dst_pulse = sync_ff2 != sync_dly;\n"));
 }
@@ -365,46 +456,56 @@ fn golden_hierarchy_top() {
     let design = compile_example_clean("hierarchy_top.shdl");
     assert_eq!(design.top, "HierarchyTop");
 
+    // Item 5: ONLY 2 files emitted (`AccCounter.v` + `HierarchyTop.v`), NOT 2 specialized copies!
     let emitted = codegen::emit_design(&design);
     let emitted_names: Vec<&str> = emitted.iter().map(|(f, _)| f.as_str()).collect();
-    assert_eq!(
-        emitted_names,
-        vec![
-            "AccCounter_WIDTH_8_MAX_VAL_100.v",
-            "AccCounter_WIDTH_16_MAX_VAL_255.v",
-            "HierarchyTop.v",
-        ]
-    );
+    assert_eq!(emitted_names, vec!["AccCounter.v", "HierarchyTop.v"]);
     for (fname, v) in &emitted {
         assert_verilog_invariants(fname, v);
+        assert_signals_declared_at_top(fname, v);
     }
 
     // Write multi-file output + filelist.f and verify dependency order
     let dir = tempfile::tempdir().expect("tempdir");
     let written = codegen::write_output(&design, dir.path(), false, true).expect("write_output");
-    assert_eq!(written.len(), 4);
+    assert_eq!(written.len(), 3);
 
     let filelist = fs::read_to_string(dir.path().join("filelist.f")).expect("read filelist.f");
     let fl_lines: Vec<&str> = filelist.lines().collect();
-    assert_eq!(
-        fl_lines,
-        vec![
-            "AccCounter_WIDTH_8_MAX_VAL_100.v",
-            "AccCounter_WIDTH_16_MAX_VAL_255.v",
-            "HierarchyTop.v",
-        ]
+    assert_eq!(fl_lines, vec!["AccCounter.v", "HierarchyTop.v"]);
+
+    let acc_v = &emitted[0].1;
+    assert!(
+        acc_v.contains("module AccCounter #(\n    parameter WIDTH   = 8,\n    parameter MAX_VAL = 100\n) ("),
+        "expected parameterized AccCounter.v, got:\n{acc_v}"
     );
 
-    let top_v = &emitted[2].1;
+    let top_v = &emitted[1].1;
+    // Item 1: Same-line trailing comments stay on the exact same line (NOT on next line!)
+    assert!(
+        top_v.contains(
+            "\
+    input  wire        clk,   // 全局系统时钟
+    input  wire        rst_n, // 全局异步低有效复位
+    // 8-bit 通道使能与输入
+    input  wire        en_narrow,"
+        ),
+        "expected exact same-line trailing comment layout, got:\n{top_v}"
+    );
+
     // Preserved source comments
     assert!(top_v.contains("// 双通道累加器顶层集成模块\nmodule HierarchyTop ("));
     assert!(top_v.contains("    // 窄位宽累加通道实例（WIDTH = 8, MAX_VAL = 100）\n"));
     assert!(top_v.contains("    // 宽位宽累加通道实例（WIDTH = 16, MAX_VAL = 255）\n"));
 
-    // Aligned `.port (sig)` instantiations for both specializations
-    assert!(top_v.contains(
-        "\
-    AccCounter_WIDTH_8_MAX_VAL_100 u_acc_narrow (
+    // Item 5: Parameterized instantiations `.WIDTH (8)` and `.WIDTH (16)`
+    assert!(
+        top_v.contains(
+            "\
+    AccCounter #(
+        .WIDTH   (8),
+        .MAX_VAL (100)
+    ) u_acc_narrow (
         .clk      (clk),
         .rst_n    (rst_n),
         .en       (en_narrow),
@@ -413,32 +514,46 @@ fn golden_hierarchy_top() {
         .tx_ready (tx_narrow_ready),
         .tx_data  (tx_narrow_data)
     );"
-    ));
-    assert!(top_v.contains(
-        "\
-    AccCounter_WIDTH_16_MAX_VAL_255 u_acc_wide (
+        ),
+        "unexpected u_acc_narrow instantiation:\n{top_v}"
+    );
+
+    // Item 3 & Item 4: Direct post-inst bindings `.en (din_wide[0])` & `.din (din_wide)`
+    // with ZERO intermediate `assign u_acc_wide_` AND preserved comments inside `inst (...)`!
+    assert!(
+        top_v.contains(
+            "\
+    AccCounter #(
+        .WIDTH   (16),
+        .MAX_VAL (255)
+    ) u_acc_wide (
         .clk      (clk),
         .rst_n    (rst_n),
-        .en       (en_wide),
+        .en       (din_wide[0]),
         .din      (din_wide),
         .tx_valid (tx_wide_valid),
         .tx_ready (tx_wide_ready),
         .tx_data  (tx_wide_data)
+        // en  = en_wide,
+        // din = din_wide,
+        // tx  <> tx_wide,
     );"
-    ));
+        ),
+        "unexpected u_acc_wide instantiation:\n{top_v}"
+    );
 
-    // Zero redundant bundle wires inside HierarchyTop body (after `);`)
+    // Zero redundant wires or intermediate `assign` statements inside HierarchyTop body
     let body = top_v
         .split(");\n")
         .nth(1)
         .expect("module body after port list");
     assert!(
         !body.contains("    wire "),
-        "redundant bundle wires found in HierarchyTop:\n{body}"
+        "redundant wires found in HierarchyTop:\n{body}"
     );
     assert!(
         !body.contains("    assign "),
-        "redundant bundle assigns found in HierarchyTop:\n{body}"
+        "redundant assigns found in HierarchyTop:\n{body}"
     );
 }
 
@@ -451,10 +566,12 @@ fn golden_reg_file() {
     let (fname, v) = &files[0];
     assert_eq!(fname, "RegFile.v");
     assert_verilog_invariants(fname, v);
+    assert_signals_declared_at_top(fname, v);
 
-    // Preserved source comments & parameters
+    // Preserved source comments & same-line trailing port comments
     assert!(v.contains("// Parameters: WIDTH = 16, DEPTH = 8\n"));
     assert!(v.contains("// 参数化单写单读寄存器堆\nmodule RegFile ("));
+    assert!(v.contains("    input  wire        clk,   // 系统时钟\n"));
     assert!(v.contains("    // Area: write_port — 同步写端口控制\n"));
 
     // Native Verilog-2001 2D array
@@ -473,6 +590,170 @@ fn golden_reg_file() {
         "            if (we) begin\n                mem[waddr] <= wdata;\n            end\n"
     ));
     assert!(v.contains("    assign rdata = mem[raddr];\n"));
+}
+
+// =============================================================================
+// Targeted End-to-End Verification for All 13 Feedback Upgrade Items
+// =============================================================================
+
+#[test]
+fn e2e_items_6_9_10_arithmetic_and_resize_trunc_round_sat_codegen() {
+    let src = r#"
+module ArithOps(
+    ua:      in  UInt<8>,
+    ub:      in  UInt<8>,
+    sa:      in  SInt<8>,
+    sb:      in  SInt<8>,
+    u_sum:   out UInt<9>,
+    u_ext:   out UInt<12>,
+    s_ext:   out SInt<12>,
+    u_hi:    out UInt<4>,
+    u_lo:    out UInt<4>,
+    u_rnd:   out UInt<6>,
+    s_rnd:   out SInt<6>,
+    u_sat:   out UInt<6>,
+    s_sat:   out SInt<6>,
+) {
+    // Item 8 & 9: inferred W+1 width from `+` / `-`
+    sum_u = ua + ub;
+    sum_s = sa - sb;
+
+    u_sum = sum_u;
+    // Item 6 & 10: `.resize()` auto-extends unsigned (zero) and signed (sign)
+    u_ext = ua.resize(12);
+    s_ext = sa.resize(12);
+    // Item 10 (1B): `.resize(4)` drops low bits (keeps MSBs), `.trunc(4)` drops high bits (keeps LSBs)
+    u_hi  = ua.resize(4);
+    u_lo  = ua.trunc(4);
+    // Item 10: `.round()` and `.sat()` emit pure Verilog helper functions
+    u_rnd = sum_u.round(6);
+    s_rnd = sum_s.round(6);
+    u_sat = sum_u.sat(6);
+    s_sat = sum_s.sat(6);
+}
+"#;
+    let res = compile_str("arith_ops.shdl", src, &CompileOptions::default());
+    assert!(
+        !res.diagnostics.has_errors(),
+        "unexpected errors:\n{}",
+        res.diagnostics.render_all(&res.source_map)
+    );
+    let design = res.design.expect("expected design");
+    let files = codegen::emit_design(&design);
+    let (fname, v) = &files[0];
+    assert_verilog_invariants(fname, v);
+    assert_signals_declared_at_top(fname, v);
+
+    // Inferred 9-bit wires declared at top
+    assert!(v.contains("    wire        [8:0] sum_u;\n"));
+    assert!(v.contains("    wire signed [8:0] sum_s;\n"));
+
+    // Auto zero-extension vs sign-extension via `.resize(12)`
+    assert!(v.contains("    assign u_ext = {{4{1'b0}}, ua};\n"));
+    assert!(v.contains("    assign s_ext = $signed({{4{sa[7]}}, sa});\n"));
+
+    // `.resize(4)` keeps high bits `[7:4]`, `.trunc(4)` keeps low bits `[3:0]`
+    assert!(v.contains("    assign u_hi = ua[7:4];\n"));
+    assert!(v.contains("    assign u_lo = ua[3:0];\n"));
+
+    // `.round()` & `.sat()` helper functions emitted and called
+    assert!(v.contains("    function [5:0] round_u_9_6;\n"));
+    assert!(v.contains("    function signed [5:0] round_s_9_6;\n"));
+    assert!(v.contains("    function [5:0] sat_u_9_6;\n"));
+    assert!(v.contains("    function signed [5:0] sat_s_9_6;\n"));
+    assert!(v.contains("    assign u_rnd = round_u_9_6(sum_u);\n"));
+    assert!(v.contains("    assign s_rnd = round_s_9_6(sum_s);\n"));
+    assert!(v.contains("    assign u_sat = sat_u_9_6(sum_u);\n"));
+    assert!(v.contains("    assign s_sat = sat_s_9_6(sum_s);\n"));
+}
+
+#[test]
+fn e2e_items_11_12_13_area_access_set_when_and_consecutive_top_ifs() {
+    let src = r#"
+bundle Handshake<W: usize = 8> {
+    valid: out Bool,
+    ready: in  Bool,
+    data:  out UInt<W>,
+}
+
+module Top(
+    clk:    in     Clock,
+    rst_n:  in     Reset(async, low),
+    en:     in     Bool,
+    din:    in     UInt<8>,
+    tx:     master Handshake<8>,
+    flag_a: out    Bool,
+    flag_b: out    Bool,
+) {
+    domain sys(clk, rst_n);
+
+    acc:      UInt<8> init(0);
+    valid_a:  Bool    init(false);
+    valid_b:  Bool    init(false);
+
+    area acc_ctrl {
+        is_max = (acc == 100);
+        if en {
+            if is_max {
+                acc = 0;
+            } else {
+                acc = (acc + din).trunc(8);
+            }
+        }
+    }
+
+    // Item 11: External access to named area variable
+    tx.valid = acc_ctrl.is_max;
+    tx.data  = acc;
+
+    // Item 12: setWhen / clearWhen
+    area flag_a_ctrl {
+        valid_a.setWhen(en);
+        valid_a.clearWhen(tx.ready);
+    }
+
+    // Item 13: Consecutive top-level `if` statements (bottom overrides top, zero E201)
+    if en {
+        valid_b = true;
+    }
+    if tx.ready {
+        valid_b = false;
+    }
+
+    flag_a = valid_a;
+    flag_b = valid_b;
+}
+"#;
+    let res = compile_str("items_11_12_13.shdl", src, &CompileOptions::default());
+    assert!(
+        !res.diagnostics.has_errors(),
+        "unexpected errors:\n{}",
+        res.diagnostics.render_all(&res.source_map)
+    );
+    let design = res.design.expect("expected design");
+    let files = codegen::emit_design(&design);
+    let (fname, v) = &files[0];
+    assert_verilog_invariants(fname, v);
+    assert_signals_declared_at_top(fname, v);
+
+    // Item 11: `tx.valid = acc_ctrl.is_max;` -> `assign tx_valid = acc_ctrl_is_max;`
+    assert!(v.contains("    assign tx_valid = acc_ctrl_is_max;\n"));
+
+    // Item 12 & 13: Exactly 3 sequential always blocks (`acc`, `valid_a`, `valid_b`)
+    assert_eq!(
+        v.matches("always @(posedge clk or negedge rst_n)").count(),
+        3
+    );
+
+    // `valid_a` (setWhen/clearWhen) in one always block
+    assert!(v.contains(
+        "            if (en) begin\n                valid_a <= 1'b1;\n            end\n            if (tx_ready) begin\n                valid_a <= 1'b0;\n            end\n"
+    ));
+
+    // `valid_b` (consecutive top-level `if`s) in one always block (bottom overrides top)
+    assert!(v.contains(
+        "            if (en) begin\n                valid_b <= 1'b1;\n            end\n            if (tx_ready) begin\n                valid_b <= 1'b0;\n            end\n"
+    ));
 }
 
 // =============================================================================
@@ -522,16 +803,13 @@ fn cli_build_hierarchy_multi_file_with_filelist() {
         String::from_utf8_lossy(&out.stderr)
     );
 
-    let expected = [
-        "AccCounter_WIDTH_8_MAX_VAL_100.v",
-        "AccCounter_WIDTH_16_MAX_VAL_255.v",
-        "HierarchyTop.v",
-    ];
+    let expected = ["AccCounter.v", "HierarchyTop.v"];
     for fname in expected {
         let p = dir.path().join(fname);
         assert!(p.exists(), "expected generated file {}", p.display());
         let text = fs::read_to_string(&p).expect("read generated .v");
         assert_verilog_invariants(fname, &text);
+        assert_signals_declared_at_top(fname, &text);
     }
 
     let fl = fs::read_to_string(dir.path().join("filelist.f")).expect("read filelist.f");
@@ -539,6 +817,7 @@ fn cli_build_hierarchy_multi_file_with_filelist() {
     assert_eq!(lines, expected);
 
     let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("AccCounter.v"), "stdout:\n{stdout}");
     assert!(stdout.contains("HierarchyTop.v"), "stdout:\n{stdout}");
     assert!(stdout.contains("filelist.f"), "stdout:\n{stdout}");
 }
@@ -565,19 +844,15 @@ fn cli_build_hierarchy_single_file() {
 
     let single_path = dir.path().join("HierarchyTop.v");
     assert!(single_path.exists());
-    assert!(!dir.path().join("AccCounter_WIDTH_8_MAX_VAL_100.v").exists());
-    assert!(!dir.path().join("AccCounter_WIDTH_16_MAX_VAL_255.v").exists());
+    assert!(!dir.path().join("AccCounter.v").exists());
 
     let combined = fs::read_to_string(&single_path).expect("read single HierarchyTop.v");
     assert_verilog_invariants("HierarchyTop.v", &combined);
     let p1 = combined
-        .find("module AccCounter_WIDTH_8_MAX_VAL_100 (")
-        .expect("first spec");
-    let p2 = combined
-        .find("module AccCounter_WIDTH_16_MAX_VAL_255 (")
-        .expect("second spec");
-    let p3 = combined.find("module HierarchyTop (").expect("top module");
-    assert!(p1 < p2 && p2 < p3, "expected leaf-first module order");
+        .find("module AccCounter #(")
+        .expect("parameterized AccCounter module");
+    let p2 = combined.find("module HierarchyTop (").expect("top module");
+    assert!(p1 < p2, "expected leaf-first module order");
 }
 
 #[test]
@@ -640,7 +915,7 @@ module Bad(
 module BadWidth(
     a: in  UInt<8>,
     b: in  UInt<16>,
-    y: out UInt<8>,
+    y: out UInt<17>,
 ) {
     y = a + b;
 }

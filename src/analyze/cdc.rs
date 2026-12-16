@@ -4,7 +4,7 @@ use crate::analyze::comb_loop::{compute_comb_summaries, CombSummary};
 use crate::diag::{Diagnostic, DiagnosticBag};
 use crate::elaborate::types::FieldDir;
 use crate::ir::{
-    DesignIr, ExprIr, ExprIrKind, LValueIr, MatchPatIr, ModuleIr, SignalKind, StmtIr,
+    DesignIr, ExprIr, ExprIrKind, InstConnRhs, LValueIr, MatchPatIr, ModuleIr, SignalKind, StmtIr,
 };
 use crate::span::Span;
 
@@ -69,29 +69,39 @@ fn check_module_cdc(
         let Some(child_summary) = summaries.get(&inst.module_name) else {
             continue;
         };
-        let mut in_conns: HashMap<&str, &str> = HashMap::new();
+        let mut in_conns: HashMap<&str, Vec<String>> = HashMap::new();
         let mut out_conns: HashMap<&str, &str> = HashMap::new();
         for conn in &inst.connections {
             match conn.dir {
                 FieldDir::In => {
-                    in_conns.insert(conn.port_name.as_str(), conn.signal.as_str());
+                    let mut srcs = Vec::new();
+                    match &conn.rhs {
+                        InstConnRhs::Signal(s) => srcs.push(s.clone()),
+                        InstConnRhs::Expr(e) => collect_expr_signals_no_sync(e, &mut srcs),
+                    }
+                    in_conns.insert(conn.port_name.as_str(), srcs);
                 }
                 FieldDir::Out => {
-                    out_conns.insert(conn.port_name.as_str(), conn.signal.as_str());
+                    if let Some(sig) = conn.as_signal() {
+                        out_conns.insert(conn.port_name.as_str(), sig);
+                    }
                 }
             }
         }
 
         for (child_in, child_outs) in child_summary {
-            let Some(&src_sig) = in_conns.get(child_in.as_str()) else {
+            let Some(srcs) = in_conns.get(child_in.as_str()) else {
                 continue;
             };
+            if srcs.is_empty() {
+                continue;
+            }
             for child_out in child_outs {
                 let Some(&dst_sig) = out_conns.get(child_out.as_str()) else {
                     continue;
                 };
                 if !reg_signals.contains(dst_sig) {
-                    prop_edges.push((dst_sig.to_string(), vec![src_sig.to_string()]));
+                    prop_edges.push((dst_sig.to_string(), srcs.clone()));
                 }
             }
         }
@@ -207,7 +217,10 @@ fn collect_lvalue_index_signals_no_sync(lv: &LValueIr, out: &mut Vec<String>) {
 fn collect_expr_signals_no_sync(expr: &ExprIr, out: &mut Vec<String>) {
     match &expr.kind {
         ExprIrKind::CdcSync(_) => {}
-        ExprIrKind::Lit { .. } | ExprIrKind::BoolLit(_) | ExprIrKind::EnumLit { .. } => {}
+        ExprIrKind::Lit { .. }
+        | ExprIrKind::BoolLit(_)
+        | ExprIrKind::EnumLit { .. }
+        | ExprIrKind::ParamRef { .. } => {}
         ExprIrKind::Signal(name) => out.push(name.clone()),
         ExprIrKind::Index { signal, idx, .. } => {
             out.push(signal.clone());
@@ -319,7 +332,10 @@ fn check_expr_cdc(
 ) {
     match &expr.kind {
         ExprIrKind::CdcSync(_) => {}
-        ExprIrKind::Lit { .. } | ExprIrKind::BoolLit(_) | ExprIrKind::EnumLit { .. } => {}
+        ExprIrKind::Lit { .. }
+        | ExprIrKind::BoolLit(_)
+        | ExprIrKind::EnumLit { .. }
+        | ExprIrKind::ParamRef { .. } => {}
         ExprIrKind::Signal(sig_name) => {
             check_signal_cdc(
                 sig_name,

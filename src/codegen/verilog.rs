@@ -4,8 +4,8 @@ use std::fmt::Write;
 use crate::ast::{BinaryOp, UnaryOp};
 use crate::elaborate::types::FieldDir;
 use crate::ir::{
-    enum_localparam_name, AreaIr, CastKind, ClockDomainIr, EnumIr, ExprIr, ExprIrKind, InstIr,
-    LValueIr, MatchPatIr, ModuleIr, PortIr, SeqBlockIr, SignalIr, SignalKind, StmtIr,
+    enum_localparam_name, AreaIr, CastKind, ClockDomainIr, EnumIr, ExprIr, ExprIrKind, InstConnRhs,
+    InstIr, LValueIr, MatchPatIr, ModuleIr, PortIr, SeqBlockIr, SignalIr, SignalKind, StmtIr,
 };
 use crate::lexer::IntBase;
 
@@ -16,20 +16,33 @@ pub fn emit_module(module: &ModuleIr) -> String {
     emitter.emit()
 }
 
+fn format_trailing_comment(tc: &Option<String>) -> Option<&str> {
+    tc.as_deref()
+        .map(str::trim_end)
+        .filter(|s| !s.is_empty())
+}
+
 struct VerilogEmitter<'a> {
     module: &'a ModuleIr,
     /// Identifiers already claimed by the module namespace (ports, signals,
-    /// instances, enum localparams, module name, and emitted helpers).
+    /// parameters, instances, enum localparams, module name, and emitted helpers).
     reserved_names: HashSet<String>,
     /// Deduplicated `(base_w, hi, lo) -> fn_name` pure slice helper functions
-    /// emitted on demand for non-signal compound `Slice` / `Trunc` expressions.
+    /// emitted on demand for non-signal compound `Slice` / `Trunc` / `ResizeLow` expressions.
     slice_helpers: BTreeMap<(usize, usize, usize), String>,
+    /// Deduplicated `(signed, from, to) -> fn_name` pure half-up rounding helpers.
+    round_helpers: BTreeMap<(bool, usize, usize), String>,
+    /// Deduplicated `(signed, from, to) -> fn_name` pure saturation helpers.
+    sat_helpers: BTreeMap<(bool, usize, usize), String>,
 }
 
 impl<'a> VerilogEmitter<'a> {
     fn new(module: &'a ModuleIr) -> Self {
         let mut reserved_names = HashSet::new();
         reserved_names.insert(module.name.clone());
+        for p in &module.params {
+            reserved_names.insert(p.name.clone());
+        }
         for p in &module.ports {
             reserved_names.insert(p.name.clone());
         }
@@ -48,6 +61,8 @@ impl<'a> VerilogEmitter<'a> {
             module,
             reserved_names,
             slice_helpers: BTreeMap::new(),
+            round_helpers: BTreeMap::new(),
+            sat_helpers: BTreeMap::new(),
         }
     }
 
@@ -58,36 +73,27 @@ impl<'a> VerilogEmitter<'a> {
         emit_module_decl(&mut out, self.module);
         emit_enums(&mut out, &self.module.enums);
 
-        let area_local_set: HashSet<&str> = self
-            .module
-            .areas
-            .iter()
-            .flat_map(|a| a.local_signals.iter().map(String::as_str))
-            .collect();
-
-        let top_signals: Vec<&SignalIr> = self
-            .module
-            .signals
-            .iter()
-            .filter(|s| !area_local_set.contains(s.name.as_str()))
-            .collect();
-
-        if !top_signals.is_empty() {
+        // Emit ALL signal declarations (top-level and area-local) grouped at the
+        // top of the module with unified column alignment.
+        let all_signals: Vec<&SignalIr> = self.module.signals.iter().collect();
+        if !all_signals.is_empty() {
             out.push('\n');
-            emit_signal_decls(&mut out, &top_signals);
+            emit_signal_decls(&mut out, &all_signals);
         }
 
         // Render logic areas and submodule instantiations first so we know which
-        // on-demand slice helper functions (if any) are actually referenced.
+        // on-demand helper functions (if any) are actually referenced.
         let mut body = String::new();
         for area in &self.module.areas {
             self.emit_area(&mut body, area);
         }
         for inst in &self.module.instances {
-            emit_instance(&mut body, inst);
+            self.emit_instance(&mut body, inst);
         }
 
         emit_slice_helpers(&mut out, &self.slice_helpers);
+        emit_round_helpers(&mut out, &self.round_helpers);
+        emit_sat_helpers(&mut out, &self.sat_helpers);
         out.push_str(&body);
         out.push_str("\nendmodule\n");
         out
@@ -103,6 +109,27 @@ impl<'a> VerilogEmitter<'a> {
         None
     }
 
+    fn signal_has_width_expr(&self, name: &str) -> bool {
+        if let Some(p) = self.module.find_port(name) {
+            return p.width_expr.is_some();
+        }
+        if let Some(s) = self.module.find_signal(name) {
+            return s.width_expr.is_some();
+        }
+        false
+    }
+
+    fn lookup_target_width_expr(&self, lv: &LValueIr) -> Option<&'a str> {
+        let name = lv.signal_name();
+        if let Some(p) = self.module.find_port(name) {
+            return p.width_expr.as_deref();
+        }
+        if let Some(s) = self.module.find_signal(name) {
+            return s.width_expr.as_deref();
+        }
+        None
+    }
+
     fn signal_is_signed(&self, name: &str) -> bool {
         if let Some(p) = self.module.find_port(name) {
             return p.ty.is_signed();
@@ -113,11 +140,7 @@ impl<'a> VerilogEmitter<'a> {
         false
     }
 
-    fn get_or_register_slice_helper(&mut self, base_w: usize, hi: usize, lo: usize) -> String {
-        if let Some(existing) = self.slice_helpers.get(&(base_w, hi, lo)) {
-            return existing.clone();
-        }
-        let base_name = format!("bits_{base_w}_{hi}_{lo}");
+    fn alloc_helper_name(&mut self, base_name: String) -> String {
         let name = if !self.reserved_names.contains(&base_name) {
             base_name
         } else {
@@ -136,20 +159,41 @@ impl<'a> VerilogEmitter<'a> {
             }
         };
         self.reserved_names.insert(name.clone());
+        name
+    }
+
+    fn get_or_register_slice_helper(&mut self, base_w: usize, hi: usize, lo: usize) -> String {
+        if let Some(existing) = self.slice_helpers.get(&(base_w, hi, lo)) {
+            return existing.clone();
+        }
+        let name = self.alloc_helper_name(format!("bits_{base_w}_{hi}_{lo}"));
         self.slice_helpers.insert((base_w, hi, lo), name.clone());
         name
     }
 
-    fn emit_area(&mut self, out: &mut String, area: &AreaIr) {
-        let local_sigs: Vec<&SignalIr> = area
-            .local_signals
-            .iter()
-            .filter_map(|name| self.module.find_signal(name))
-            .collect();
+    fn get_or_register_round_helper(&mut self, signed: bool, from: usize, to: usize) -> String {
+        if let Some(existing) = self.round_helpers.get(&(signed, from, to)) {
+            return existing.clone();
+        }
+        let tag = if signed { "s" } else { "u" };
+        let name = self.alloc_helper_name(format!("round_{tag}_{from}_{to}"));
+        self.round_helpers.insert((signed, from, to), name.clone());
+        name
+    }
 
+    fn get_or_register_sat_helper(&mut self, signed: bool, from: usize, to: usize) -> String {
+        if let Some(existing) = self.sat_helpers.get(&(signed, from, to)) {
+            return existing.clone();
+        }
+        let tag = if signed { "s" } else { "u" };
+        let name = self.alloc_helper_name(format!("sat_{tag}_{from}_{to}"));
+        self.sat_helpers.insert((signed, from, to), name.clone());
+        name
+    }
+
+    fn emit_area(&mut self, out: &mut String, area: &AreaIr) {
         if area.name.is_none()
             && area.comments.is_empty()
-            && local_sigs.is_empty()
             && area.assigns.is_empty()
             && area.comb_blocks.is_empty()
             && area.seq_blocks.is_empty()
@@ -182,20 +226,16 @@ impl<'a> VerilogEmitter<'a> {
 
         let mut emitted_section = false;
 
-        if !local_sigs.is_empty() {
-            emit_signal_decls(out, &local_sigs);
-            emitted_section = true;
-        }
-
         if !area.assigns.is_empty() {
-            if emitted_section {
-                out.push('\n');
-            }
             for assign in &area.assigns {
                 emit_comments(out, &assign.comments, 4);
                 let lhs = self.format_lvalue(&assign.lhs);
-                let rhs = self.format_expr(&assign.rhs, false);
-                let _ = writeln!(out, "    assign {lhs} = {rhs};");
+                let rhs = self.format_rhs_for_target(&assign.rhs, &assign.lhs);
+                if let Some(tc) = format_trailing_comment(&assign.trailing_comment) {
+                    let _ = writeln!(out, "    assign {lhs} = {rhs}; // {tc}");
+                } else {
+                    let _ = writeln!(out, "    assign {lhs} = {rhs};");
+                }
             }
             emitted_section = true;
         }
@@ -253,7 +293,7 @@ impl<'a> VerilogEmitter<'a> {
                 let _ = writeln!(out, "        if ({rst_cond}) begin");
                 for (lhs, init_expr) in &sb.resets {
                     let lhs_s = self.format_lvalue(lhs);
-                    let init_s = self.format_expr(init_expr, false);
+                    let init_s = self.format_rhs_for_target(init_expr, lhs);
                     let _ = writeln!(out, "            {lhs_s} <= {init_s};");
                 }
                 if sb.stmts.is_empty() {
@@ -265,6 +305,104 @@ impl<'a> VerilogEmitter<'a> {
                 }
                 out.push_str("    end\n");
             }
+        }
+    }
+
+    fn emit_instance(&mut self, out: &mut String, inst: &InstIr) {
+        out.push('\n');
+        emit_comments(out, &inst.comments, 4);
+
+        let has_body = !inst.connections.is_empty() || !inst.trailing_body_comments.is_empty();
+        let inst_tc = format_trailing_comment(&inst.trailing_comment);
+
+        if !inst.param_args.is_empty() {
+            let _ = writeln!(out, "    {} #(", inst.module_name);
+            let max_param_len = inst
+                .param_args
+                .iter()
+                .map(|(k, _)| k.len())
+                .max()
+                .unwrap_or(0);
+            for (idx, (pname, pval)) in inst.param_args.iter().enumerate() {
+                let comma = if idx + 1 < inst.param_args.len() {
+                    ","
+                } else {
+                    ""
+                };
+                let _ = writeln!(
+                    out,
+                    "        .{pname:<max_param_len$} ({pval}){comma}"
+                );
+            }
+            if !has_body {
+                if let Some(tc) = inst_tc {
+                    let _ = writeln!(out, "    ) {} (); // {tc}", inst.name);
+                } else {
+                    let _ = writeln!(out, "    ) {} ();", inst.name);
+                }
+                return;
+            }
+            let _ = writeln!(out, "    ) {} (", inst.name);
+        } else if !has_body {
+            if let Some(tc) = inst_tc {
+                let _ = writeln!(out, "    {} {} (); // {tc}", inst.module_name, inst.name);
+            } else {
+                let _ = writeln!(out, "    {} {} ();", inst.module_name, inst.name);
+            }
+            return;
+        } else {
+            let _ = writeln!(out, "    {} {} (", inst.module_name, inst.name);
+        }
+
+        let max_port_len = inst
+            .connections
+            .iter()
+            .map(|c| c.port_name.len())
+            .max()
+            .unwrap_or(0);
+
+        let mut rendered: Vec<(&[String], String, Option<&str>)> =
+            Vec::with_capacity(inst.connections.len());
+        for (idx, conn) in inst.connections.iter().enumerate() {
+            let comma = if idx + 1 < inst.connections.len() {
+                ","
+            } else {
+                ""
+            };
+            let rhs_s = match &conn.rhs {
+                InstConnRhs::Signal(s) => s.clone(),
+                InstConnRhs::Expr(e) => self.format_expr(e, true),
+            };
+            let line = format!(
+                "        .{:<max_port_len$} ({}){}",
+                conn.port_name, rhs_s, comma
+            );
+            let tc = format_trailing_comment(&conn.trailing_comment);
+            rendered.push((&conn.comments, line, tc));
+        }
+
+        let max_commented_len = rendered
+            .iter()
+            .filter(|(_, _, tc)| tc.is_some())
+            .map(|(_, line, _)| line.len())
+            .max()
+            .unwrap_or(0);
+
+        for (comments, line, tc) in rendered {
+            emit_comments(out, comments, 8);
+            if let Some(tc) = tc {
+                let _ = writeln!(out, "{line:<max_commented_len$} // {tc}");
+            } else {
+                let _ = writeln!(out, "{line}");
+            }
+        }
+
+        emit_comments(out, &inst.trailing_body_comments, 8);
+
+        if let Some(tc) = inst_tc {
+            let _ = writeln!(out, "    ); // {tc}");
+        } else {
+            out.push_str("    );\n");
         }
     }
 
@@ -280,12 +418,20 @@ impl<'a> VerilogEmitter<'a> {
 
         match stmt {
             StmtIr::Assign {
-                lhs, rhs, comments, ..
+                lhs,
+                rhs,
+                comments,
+                trailing_comment,
+                ..
             } => {
                 emit_comments(out, comments, indent);
                 let lhs_s = self.format_lvalue(lhs);
-                let rhs_s = self.format_expr(rhs, false);
-                let _ = writeln!(out, "{pad}{lhs_s} {assign_op} {rhs_s};");
+                let rhs_s = self.format_rhs_for_target(rhs, lhs);
+                if let Some(tc) = format_trailing_comment(trailing_comment) {
+                    let _ = writeln!(out, "{pad}{lhs_s} {assign_op} {rhs_s}; // {tc}");
+                } else {
+                    let _ = writeln!(out, "{pad}{lhs_s} {assign_op} {rhs_s};");
+                }
             }
             StmtIr::If {
                 cond,
@@ -318,13 +464,25 @@ impl<'a> VerilogEmitter<'a> {
                         MatchPatIr::Expr(e) => self.format_expr(e, true),
                     };
                     if let [StmtIr::Assign {
-                        lhs, rhs, comments, ..
+                        lhs,
+                        rhs,
+                        comments,
+                        trailing_comment,
+                        ..
                     }] = arm.body.as_slice()
                     {
                         if comments.is_empty() {
                             let lhs_s = self.format_lvalue(lhs);
-                            let rhs_s = self.format_expr(rhs, false);
-                            let _ = writeln!(out, "{arm_pad}{pat}: {lhs_s} {assign_op} {rhs_s};");
+                            let rhs_s = self.format_rhs_for_target(rhs, lhs);
+                            if let Some(tc) = format_trailing_comment(trailing_comment) {
+                                let _ = writeln!(
+                                    out,
+                                    "{arm_pad}{pat}: {lhs_s} {assign_op} {rhs_s}; // {tc}"
+                                );
+                            } else {
+                                let _ =
+                                    writeln!(out, "{arm_pad}{pat}: {lhs_s} {assign_op} {rhs_s};");
+                            }
                             continue;
                         }
                     }
@@ -417,6 +575,15 @@ impl<'a> VerilogEmitter<'a> {
         self.format_expr_prec(expr, self_determined).0
     }
 
+    fn format_rhs_for_target(&mut self, rhs: &ExprIr, target: &LValueIr) -> String {
+        if let Some(wexpr) = self.lookup_target_width_expr(target) {
+            if matches!(unwrap_cdc(rhs).kind, ExprIrKind::Lit { value: 0, .. }) {
+                return format_zero_for_width_expr(wexpr);
+            }
+        }
+        self.format_expr(rhs, false)
+    }
+
     fn format_as_signed(&mut self, expr: &ExprIr) -> String {
         let inner = unwrap_cdc(expr);
         if matches!(
@@ -481,6 +648,83 @@ impl<'a> VerilogEmitter<'a> {
         }
     }
 
+    fn format_binary_expr(
+        &mut self,
+        op: BinaryOp,
+        lhs: &ExprIr,
+        rhs: &ExprIr,
+        self_determined: bool,
+    ) -> (String, u8) {
+        if op == BinaryOp::Mul {
+            let res_w = lhs.ty.width() + rhs.ty.width();
+            let l = self.format_mul_operand(lhs, res_w, self_determined, false);
+            let r = self.format_mul_operand(rhs, res_w, self_determined, true);
+            return (format!("{l} * {r}"), 11);
+        }
+
+        let prec = binary_prec(op);
+        let op_str = match op {
+            BinaryOp::Mul => "*",
+            BinaryOp::Add => "+",
+            BinaryOp::Sub => "-",
+            BinaryOp::Shl => "<<",
+            BinaryOp::Shr => {
+                if lhs.ty.is_signed() {
+                    ">>>"
+                } else {
+                    ">>"
+                }
+            }
+            BinaryOp::Lt => "<",
+            BinaryOp::LtEq => "<=",
+            BinaryOp::Gt => ">",
+            BinaryOp::GtEq => ">=",
+            BinaryOp::Eq => "==",
+            BinaryOp::NotEq => "!=",
+            BinaryOp::BitAnd => "&",
+            BinaryOp::BitXor => "^",
+            BinaryOp::BitOr => "|",
+            BinaryOp::LogAnd => "&&",
+            BinaryOp::LogOr => "||",
+        };
+
+        let (lhs_sd, rhs_sd) = match op {
+            BinaryOp::Add
+            | BinaryOp::Sub
+            | BinaryOp::Mul
+            | BinaryOp::BitAnd
+            | BinaryOp::BitXor
+            | BinaryOp::BitOr => (self_determined, self_determined),
+            BinaryOp::Shl | BinaryOp::Shr => (self_determined, true),
+            BinaryOp::Lt
+            | BinaryOp::LtEq
+            | BinaryOp::Gt
+            | BinaryOp::GtEq
+            | BinaryOp::Eq
+            | BinaryOp::NotEq
+            | BinaryOp::LogAnd
+            | BinaryOp::LogOr => (true, true),
+        };
+
+        let (lhs_s, lhs_p) = self.format_expr_prec(lhs, lhs_sd);
+        let lhs_out = if lhs_p < prec {
+            format!("({lhs_s})")
+        } else {
+            lhs_s
+        };
+
+        let (rhs_s, rhs_p) = self.format_expr_prec(rhs, rhs_sd);
+        let rhs_starts_with_minus =
+            matches!(op, BinaryOp::Add | BinaryOp::Sub) && rhs_s.starts_with('-');
+        let rhs_out = if rhs_p <= prec || rhs_starts_with_minus {
+            format!("({rhs_s})")
+        } else {
+            rhs_s
+        };
+
+        (format!("{lhs_out} {op_str} {rhs_out}"), prec)
+    }
+
     /// Returns `(formatted_text, precedence_level)` with Verilog-2001 precedence:
     /// 1 = Ternary, 2..11 = Binary, 12 = Unary, 13 = Atom.
     fn format_expr_prec(&mut self, expr: &ExprIr, self_determined: bool) -> (String, u8) {
@@ -498,6 +742,8 @@ impl<'a> VerilogEmitter<'a> {
                 (enum_localparam_name(enum_name, variant), 13)
             }
 
+            ExprIrKind::ParamRef { name, .. } => (name.clone(), 13),
+
             ExprIrKind::Signal(name) => (name.clone(), 13),
 
             ExprIrKind::Index {
@@ -505,7 +751,10 @@ impl<'a> VerilogEmitter<'a> {
                 idx,
                 is_array,
             } => {
-                if !*is_array && self.signal_scalar_width(signal) == Some(1) {
+                if !*is_array
+                    && !self.signal_has_width_expr(signal)
+                    && self.signal_scalar_width(signal) == Some(1)
+                {
                     let s = if self.signal_is_signed(signal) {
                         format!("$unsigned({signal})")
                     } else {
@@ -519,8 +768,14 @@ impl<'a> VerilogEmitter<'a> {
 
             ExprIrKind::Slice { base, hi, lo } => {
                 if let Some(target) = self.format_direct_slice_target(base) {
+                    let base_has_param_w = match &unwrap_cdc(base).kind {
+                        ExprIrKind::Signal(s) | ExprIrKind::Index { signal: s, .. } => {
+                            self.signal_has_width_expr(s)
+                        }
+                        _ => false,
+                    };
                     let s = if hi == lo {
-                        if base.ty.width() <= 1 {
+                        if base.ty.width() <= 1 && !base_has_param_w {
                             if base.ty.is_signed() {
                                 format!("$unsigned({target})")
                             } else {
@@ -601,74 +856,7 @@ impl<'a> VerilogEmitter<'a> {
             }
 
             ExprIrKind::Binary { op, lhs, rhs } => {
-                if *op == BinaryOp::Mul {
-                    let res_w = lhs.ty.width() + rhs.ty.width();
-                    let l = self.format_mul_operand(lhs, res_w, self_determined, false);
-                    let r = self.format_mul_operand(rhs, res_w, self_determined, true);
-                    return (format!("{l} * {r}"), 11);
-                }
-
-                let prec = binary_prec(*op);
-                let op_str = match op {
-                    BinaryOp::Mul => "*",
-                    BinaryOp::Add => "+",
-                    BinaryOp::Sub => "-",
-                    BinaryOp::Shl => "<<",
-                    BinaryOp::Shr => {
-                        if lhs.ty.is_signed() {
-                            ">>>"
-                        } else {
-                            ">>"
-                        }
-                    }
-                    BinaryOp::Lt => "<",
-                    BinaryOp::LtEq => "<=",
-                    BinaryOp::Gt => ">",
-                    BinaryOp::GtEq => ">=",
-                    BinaryOp::Eq => "==",
-                    BinaryOp::NotEq => "!=",
-                    BinaryOp::BitAnd => "&",
-                    BinaryOp::BitXor => "^",
-                    BinaryOp::BitOr => "|",
-                    BinaryOp::LogAnd => "&&",
-                    BinaryOp::LogOr => "||",
-                };
-
-                let (lhs_sd, rhs_sd) = match op {
-                    BinaryOp::Add
-                    | BinaryOp::Sub
-                    | BinaryOp::Mul
-                    | BinaryOp::BitAnd
-                    | BinaryOp::BitXor
-                    | BinaryOp::BitOr => (self_determined, self_determined),
-                    BinaryOp::Shl | BinaryOp::Shr => (self_determined, true),
-                    BinaryOp::Lt
-                    | BinaryOp::LtEq
-                    | BinaryOp::Gt
-                    | BinaryOp::GtEq
-                    | BinaryOp::Eq
-                    | BinaryOp::NotEq
-                    | BinaryOp::LogAnd
-                    | BinaryOp::LogOr => (true, true),
-                };
-
-                let (lhs_s, lhs_p) = self.format_expr_prec(lhs, lhs_sd);
-                let lhs_out = if lhs_p < prec {
-                    format!("({lhs_s})")
-                } else {
-                    lhs_s
-                };
-
-                let (rhs_s, rhs_p) = self.format_expr_prec(rhs, rhs_sd);
-                let rhs_starts_with_minus =
-                    matches!(op, BinaryOp::Add | BinaryOp::Sub) && rhs_s.starts_with('-');
-                let rhs_out = if rhs_p <= prec || rhs_starts_with_minus {
-                    format!("({rhs_s})")
-                } else {
-                    rhs_s
-                };
-
-                (format!("{lhs_out} {op_str} {rhs_out}"), prec)
+                self.format_binary_expr(*op, lhs, rhs, self_determined)
             }
 
             ExprIrKind::AddExt { lhs, rhs } => self.format_add_sub_ext("+", lhs, rhs),
@@ -710,7 +898,61 @@ impl<'a> VerilogEmitter<'a> {
                         (self.format_sign_ext_operand(inner, *to), 13)
                     }
                 }
+                CastKind::ResizeLow { from, to } => {
+                    if *to == 0 || *to >= *from {
+                        return self.format_expr_prec(inner, self_determined);
+                    }
+                    let shift = from - to;
+                    let hi = from - 1;
+                    if let Some(target) = self.format_direct_slice_target(inner) {
+                        let sliced = if *to == 1 {
+                            format!("{target}[{hi}]")
+                        } else {
+                            format!("{target}[{hi}:{shift}]")
+                        };
+                        if expr.ty.is_signed() {
+                            (format!("$signed({sliced})"), 13)
+                        } else {
+                            (sliced, 13)
+                        }
+                    } else {
+                        let fn_name = self.get_or_register_slice_helper(*from, hi, shift);
+                        let arg = self.format_expr(inner, true);
+                        let call = format!("{fn_name}({arg})");
+                        if expr.ty.is_signed() {
+                            (format!("$signed({call})"), 13)
+                        } else {
+                            (call, 13)
+                        }
+                    }
+                }
                 CastKind::Trunc { to } => {
+                    // Clean carry-drop simplification: `(a + b).trunc(W)` / `(a - b).trunc(W)`
+                    // where both operands are W bits emits clean wrapping `a + b` / `a - b`.
+                    match &unwrap_cdc(inner).kind {
+                        ExprIrKind::AddExt { lhs, rhs }
+                            if lhs.ty.width() == *to && rhs.ty.width() == *to =>
+                        {
+                            return self.format_binary_expr(
+                                BinaryOp::Add,
+                                lhs,
+                                rhs,
+                                self_determined,
+                            );
+                        }
+                        ExprIrKind::SubExt { lhs, rhs }
+                            if lhs.ty.width() == *to && rhs.ty.width() == *to =>
+                        {
+                            return self.format_binary_expr(
+                                BinaryOp::Sub,
+                                lhs,
+                                rhs,
+                                self_determined,
+                            );
+                        }
+                        _ => {}
+                    }
+
                     let from = inner.ty.width();
                     if *to == 0 || *to >= from {
                         return self.format_expr_prec(inner, self_determined);
@@ -738,6 +980,24 @@ impl<'a> VerilogEmitter<'a> {
                             (call, 13)
                         }
                     }
+                }
+                CastKind::Round { from, to } => {
+                    if *to == 0 || *to >= *from {
+                        return self.format_expr_prec(inner, self_determined);
+                    }
+                    let fn_name =
+                        self.get_or_register_round_helper(expr.ty.is_signed(), *from, *to);
+                    let arg = self.format_expr(inner, true);
+                    (format!("{fn_name}({arg})"), 13)
+                }
+                CastKind::Sat { from, to } => {
+                    if *to == 0 || *to >= *from {
+                        return self.format_expr_prec(inner, self_determined);
+                    }
+                    let fn_name =
+                        self.get_or_register_sat_helper(expr.ty.is_signed(), *from, *to);
+                    let arg = self.format_expr(inner, true);
+                    (format!("{fn_name}({arg})"), 13)
                 }
             },
 
@@ -783,6 +1043,15 @@ impl<'a> VerilogEmitter<'a> {
     }
 }
 
+fn is_carry_drop_add_sub(inner: &ExprIr, to: usize) -> bool {
+    match &unwrap_cdc(inner).kind {
+        ExprIrKind::AddExt { lhs, rhs } | ExprIrKind::SubExt { lhs, rhs } => {
+            lhs.ty.width() == to && rhs.ty.width() == to
+        }
+        _ => false,
+    }
+}
+
 /// Returns `true` if `expr` evaluates to the exact same value in a wider
 /// IEEE 1364-2001 context-determined expression (such as an operand of `*`
 /// targeting `W1 + W2` bits) without context-width bleeding into wrapping ops.
@@ -791,6 +1060,7 @@ fn is_context_width_invariant(expr: &ExprIr) -> bool {
         ExprIrKind::Lit { .. }
         | ExprIrKind::BoolLit(_)
         | ExprIrKind::EnumLit { .. }
+        | ExprIrKind::ParamRef { .. }
         | ExprIrKind::Signal(_)
         | ExprIrKind::Index { .. }
         | ExprIrKind::Concat(_)
@@ -819,8 +1089,19 @@ fn is_context_width_invariant(expr: &ExprIr) -> bool {
                     is_context_width_invariant(inner)
                 }
             }
+            CastKind::ResizeLow { from, to }
+            | CastKind::Round { from, to }
+            | CastKind::Sat { from, to } => {
+                if *to > 0 && *to < *from {
+                    true
+                } else {
+                    is_context_width_invariant(inner)
+                }
+            }
             CastKind::Trunc { to } => {
-                if *to > 0 && *to < inner.ty.width() {
+                if is_carry_drop_add_sub(inner, *to) {
+                    false
+                } else if *to > 0 && *to < inner.ty.width() {
                     true
                 } else {
                     is_context_width_invariant(inner)
@@ -864,6 +1145,159 @@ fn emit_slice_helpers(out: &mut String, helpers: &BTreeMap<(usize, usize, usize)
     }
 }
 
+fn emit_round_helpers(out: &mut String, helpers: &BTreeMap<(bool, usize, usize), String>) {
+    for (&(signed, from, to), fn_name) in helpers {
+        let shift = from - to;
+        let hi = from - 1;
+        let rnd_bit = shift - 1;
+
+        out.push('\n');
+        if signed {
+            if to == 1 {
+                let _ = writeln!(out, "    function signed {fn_name};");
+            } else {
+                let _ = writeln!(out, "    function signed [{}:0] {fn_name};", to - 1);
+            }
+            let _ = writeln!(out, "        input signed [{hi}:0] val;");
+        } else {
+            if to == 1 {
+                let _ = writeln!(out, "    function {fn_name};");
+            } else {
+                let _ = writeln!(out, "    function [{}:0] {fn_name};", to - 1);
+            }
+            let _ = writeln!(out, "        input [{hi}:0] val;");
+        }
+
+        out.push_str("        begin\n");
+        if signed {
+            if to == 1 {
+                let _ = writeln!(
+                    out,
+                    "            {fn_name} = $signed(val[{hi}]) + $signed(val[{rnd_bit}]);"
+                );
+            } else if to == 2 {
+                let _ = writeln!(
+                    out,
+                    "            {fn_name} = $signed(val[{hi}:{shift}]) + $signed({{1'b0, val[{rnd_bit}]}});"
+                );
+            } else {
+                let pad = to - 1;
+                let _ = writeln!(
+                    out,
+                    "            {fn_name} = $signed(val[{hi}:{shift}]) + $signed({{{{{pad}{{1'b0}}}}, val[{rnd_bit}]}});"
+                );
+            }
+        } else if to == 1 {
+            let _ = writeln!(out, "            {fn_name} = val[{hi}] + val[{rnd_bit}];");
+        } else if to == 2 {
+            let _ = writeln!(
+                out,
+                "            {fn_name} = val[{hi}:{shift}] + {{1'b0, val[{rnd_bit}]}};"
+            );
+        } else {
+            let pad = to - 1;
+            let _ = writeln!(
+                out,
+                "            {fn_name} = val[{hi}:{shift}] + {{{{{pad}{{1'b0}}}}, val[{rnd_bit}]}};"
+            );
+        }
+        out.push_str("        end\n");
+        out.push_str("    endfunction\n");
+    }
+}
+
+fn emit_sat_helpers(out: &mut String, helpers: &BTreeMap<(bool, usize, usize), String>) {
+    for (&(signed, from, to), fn_name) in helpers {
+        let hi = from - 1;
+
+        out.push('\n');
+        if signed {
+            if to == 1 {
+                let _ = writeln!(out, "    function signed {fn_name};");
+            } else {
+                let _ = writeln!(out, "    function signed [{}:0] {fn_name};", to - 1);
+            }
+            let _ = writeln!(out, "        input signed [{hi}:0] val;");
+            out.push_str("        begin\n");
+
+            let (pos_ovf, neg_ovf) = if from - 2 == to - 1 {
+                let chk = to - 1;
+                (
+                    format!("!val[{hi}] && val[{chk}]"),
+                    format!("val[{hi}] && !val[{chk}]"),
+                )
+            } else {
+                let upper = from - 2;
+                let lower = to - 1;
+                (
+                    format!("!val[{hi}] && (|val[{upper}:{lower}])"),
+                    format!("val[{hi}] && !(&val[{upper}:{lower}])"),
+                )
+            };
+
+            let (max_pos, min_neg, pass) = if to == 1 {
+                (
+                    "1'sb0".to_string(),
+                    "1'sb1".to_string(),
+                    "$signed(val[0])".to_string(),
+                )
+            } else if to == 2 {
+                (
+                    "{1'b0, 1'b1}".to_string(),
+                    "{1'b1, 1'b0}".to_string(),
+                    "$signed(val[1:0])".to_string(),
+                )
+            } else {
+                let rep = to - 1;
+                (
+                    format!("{{1'b0, {{{rep}{{1'b1}}}}}}"),
+                    format!("{{1'b1, {{{rep}{{1'b0}}}}}}"),
+                    format!("$signed(val[{rep}:0])"),
+                )
+            };
+
+            let _ = writeln!(out, "            if ({pos_ovf})");
+            let _ = writeln!(out, "                {fn_name} = {max_pos};");
+            let _ = writeln!(out, "            else if ({neg_ovf})");
+            let _ = writeln!(out, "                {fn_name} = {min_neg};");
+            out.push_str("            else\n");
+            let _ = writeln!(out, "                {fn_name} = {pass};");
+        } else {
+            if to == 1 {
+                let _ = writeln!(out, "    function {fn_name};");
+            } else {
+                let _ = writeln!(out, "    function [{}:0] {fn_name};", to - 1);
+            }
+            let _ = writeln!(out, "        input [{hi}:0] val;");
+            out.push_str("        begin\n");
+
+            let ovf_cond = if hi == to {
+                format!("val[{to}]")
+            } else {
+                format!("|val[{hi}:{to}]")
+            };
+            let max_val = if to == 1 {
+                "1'b1".to_string()
+            } else {
+                format!("{{{to}{{1'b1}}}}")
+            };
+            let pass = if to == 1 {
+                "val[0]".to_string()
+            } else {
+                format!("val[{}:0]", to - 1)
+            };
+
+            let _ = writeln!(out, "            if ({ovf_cond})");
+            let _ = writeln!(out, "                {fn_name} = {max_val};");
+            out.push_str("            else\n");
+            let _ = writeln!(out, "                {fn_name} = {pass};");
+        }
+
+        out.push_str("        end\n");
+        out.push_str("    endfunction\n");
+    }
+}
+
 fn emit_header(out: &mut String, module: &ModuleIr) {
     if module.source_file.is_empty() {
         out.push_str("// Generated by SimHDL v0.1\n");
@@ -875,7 +1309,7 @@ fn emit_header(out: &mut String, module: &ModuleIr) {
         );
     }
 
-    if !module.param_summary.is_empty() {
+    if module.params.is_empty() && !module.param_summary.is_empty() {
         let params: Vec<String> = module
             .param_summary
             .iter()
@@ -899,56 +1333,133 @@ fn emit_comments(out: &mut String, comments: &[String], indent: usize) {
     }
 }
 
-fn range_str(width: usize) -> String {
-    if width > 1 {
+fn is_simple_param_expr(expr: &str) -> bool {
+    !expr.is_empty()
+        && expr
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+fn format_range_opt(width: usize, width_expr: Option<&str>) -> String {
+    if let Some(expr) = width_expr {
+        let expr = expr.trim();
+        if is_simple_param_expr(expr) {
+            format!("[{expr}-1:0]")
+        } else {
+            format!("[({expr})-1:0]")
+        }
+    } else if width > 1 {
         format!("[{}:0]", width - 1)
     } else {
         String::new()
     }
 }
 
+fn format_array_range(len: usize, array_len_expr: Option<&str>) -> String {
+    if let Some(expr) = array_len_expr {
+        let expr = expr.trim();
+        if is_simple_param_expr(expr) {
+            format!("[0:{expr}-1]")
+        } else {
+            format!("[0:({expr})-1]")
+        }
+    } else {
+        format!("[0:{}]", len.saturating_sub(1))
+    }
+}
+
+fn format_zero_for_width_expr(wexpr: &str) -> String {
+    let expr = wexpr.trim();
+    if is_simple_param_expr(expr) {
+        format!("{{{expr}{{1'b0}}}}")
+    } else {
+        format!("{{({expr}){{1'b0}}}}")
+    }
+}
+
 fn emit_module_decl(out: &mut String, module: &ModuleIr) {
     emit_comments(out, &module.comments, 0);
 
-    if module.ports.is_empty() {
+    if !module.params.is_empty() {
+        let _ = writeln!(out, "module {} #(", module.name);
+        let max_param_len = module
+            .params
+            .iter()
+            .map(|p| p.name.len())
+            .max()
+            .unwrap_or(0);
+        for (idx, param) in module.params.iter().enumerate() {
+            let comma = if idx + 1 < module.params.len() { "," } else { "" };
+            let _ = writeln!(
+                out,
+                "    parameter {:<max_param_len$} = {}{}",
+                param.name, param.default_val, comma
+            );
+        }
+        if module.ports.is_empty() {
+            out.push_str(");\n");
+            return;
+        }
+        out.push_str(") (\n");
+    } else if module.ports.is_empty() {
         let _ = writeln!(out, "module {};", module.name);
         return;
+    } else {
+        let _ = writeln!(out, "module {} (", module.name);
     }
 
-    let _ = writeln!(out, "module {} (", module.name);
-
     let any_signed = module.ports.iter().any(|p| p.ty.is_signed());
-    let max_range_len = module
+    let port_ranges: Vec<String> = module
         .ports
         .iter()
-        .map(|p| range_str(p.ty.width()).len())
-        .max()
-        .unwrap_or(0);
+        .map(|p| format_range_opt(p.ty.width(), p.width_expr.as_deref()))
+        .collect();
+    let max_range_len = port_ranges.iter().map(String::len).max().unwrap_or(0);
 
+    let mut rendered: Vec<(&[String], String, Option<&str>)> =
+        Vec::with_capacity(module.ports.len());
     for (idx, port) in module.ports.iter().enumerate() {
-        emit_comments(out, &port.comments, 4);
         let dir_kind = port_dir_kind(port);
         let comma = if idx + 1 < module.ports.len() { "," } else { "" };
 
-        out.push_str("    ");
-        out.push_str(dir_kind);
+        let mut line = String::new();
+        line.push_str("    ");
+        line.push_str(dir_kind);
 
         if any_signed {
-            out.push(' ');
+            line.push(' ');
             if port.ty.is_signed() {
-                out.push_str("signed");
+                line.push_str("signed");
             } else {
-                out.push_str("      ");
+                line.push_str("      ");
             }
         }
 
         if max_range_len > 0 {
-            out.push(' ');
-            let r = range_str(port.ty.width());
-            let _ = write!(out, "{r:<max_range_len$}");
+            line.push(' ');
+            let r = &port_ranges[idx];
+            let _ = write!(line, "{r:<max_range_len$}");
         }
 
-        let _ = writeln!(out, " {}{}", port.name, comma);
+        let _ = write!(line, " {}{}", port.name, comma);
+        let tc = format_trailing_comment(&port.trailing_comment);
+        rendered.push((&port.comments, line, tc));
+    }
+
+    let max_commented_len = rendered
+        .iter()
+        .filter(|(_, _, tc)| tc.is_some())
+        .map(|(_, line, _)| line.len())
+        .max()
+        .unwrap_or(0);
+
+    for (comments, line, tc) in rendered {
+        emit_comments(out, comments, 4);
+        if let Some(tc) = tc {
+            let _ = writeln!(out, "{line:<max_commented_len$} // {tc}");
+        } else {
+            let _ = writeln!(out, "{line}");
+        }
     }
 
     out.push_str(");\n");
@@ -1005,15 +1516,14 @@ fn emit_signal_decls(out: &mut String, sigs: &[&SignalIr]) {
 
     let any_wire = sigs.iter().any(|s| !is_verilog_reg(s));
     let any_signed = sigs.iter().any(|s| s.ty.is_signed());
-    let max_range_len = sigs
+    let sig_ranges: Vec<String> = sigs
         .iter()
-        .map(|s| range_str(s.ty.width()).len())
-        .max()
-        .unwrap_or(0);
+        .map(|s| format_range_opt(s.ty.width(), s.width_expr.as_deref()))
+        .collect();
+    let max_range_len = sig_ranges.iter().map(String::len).max().unwrap_or(0);
 
-    for sig in sigs {
-        emit_comments(out, &sig.comments, 4);
-
+    let mut rendered: Vec<(&[String], String, Option<&str>)> = Vec::with_capacity(sigs.len());
+    for (idx, sig) in sigs.iter().enumerate() {
         let kind = if is_verilog_reg(sig) {
             if any_wire {
                 "reg "
@@ -1024,63 +1534,51 @@ fn emit_signal_decls(out: &mut String, sigs: &[&SignalIr]) {
             "wire"
         };
 
-        out.push_str("    ");
-        out.push_str(kind);
+        let mut line = String::new();
+        line.push_str("    ");
+        line.push_str(kind);
 
         if any_signed {
-            out.push(' ');
+            line.push(' ');
             if sig.ty.is_signed() {
-                out.push_str("signed");
+                line.push_str("signed");
             } else {
-                out.push_str("      ");
+                line.push_str("      ");
             }
         }
 
         if max_range_len > 0 {
-            out.push(' ');
-            let r = range_str(sig.ty.width());
-            let _ = write!(out, "{r:<max_range_len$}");
+            line.push(' ');
+            let r = &sig_ranges[idx];
+            let _ = write!(line, "{r:<max_range_len$}");
         }
 
-        let _ = write!(out, " {}", sig.name);
+        let _ = write!(line, " {}", sig.name);
         if let Some(len) = sig.array_len {
-            let _ = write!(out, " [0:{}]", len.saturating_sub(1));
+            let arr = format_array_range(len, sig.array_len_expr.as_deref());
+            let _ = write!(line, " {arr}");
         }
-        out.push_str(";\n");
-    }
-}
+        line.push(';');
 
-fn emit_instance(out: &mut String, inst: &InstIr) {
-    out.push('\n');
-    emit_comments(out, &inst.comments, 4);
-
-    if inst.connections.is_empty() {
-        let _ = writeln!(out, "    {} {} ();", inst.module_name, inst.name);
-        return;
+        let tc = format_trailing_comment(&sig.trailing_comment);
+        rendered.push((&sig.comments, line, tc));
     }
 
-    let _ = writeln!(out, "    {} {} (", inst.module_name, inst.name);
-    let max_port_len = inst
-        .connections
+    let max_commented_len = rendered
         .iter()
-        .map(|c| c.port_name.len())
+        .filter(|(_, _, tc)| tc.is_some())
+        .map(|(_, line, _)| line.len())
         .max()
         .unwrap_or(0);
 
-    for (idx, conn) in inst.connections.iter().enumerate() {
-        let comma = if idx + 1 < inst.connections.len() {
-            ","
+    for (comments, line, tc) in rendered {
+        emit_comments(out, comments, 4);
+        if let Some(tc) = tc {
+            let _ = writeln!(out, "{line:<max_commented_len$} // {tc}");
         } else {
-            ""
-        };
-        let _ = writeln!(
-            out,
-            "        .{:<max_port_len$} ({}){}",
-            conn.port_name, conn.signal, comma
-        );
+            let _ = writeln!(out, "{line}");
+        }
     }
-
-    out.push_str("    );\n");
 }
 
 fn unwrap_cdc(mut expr: &ExprIr) -> &ExprIr {
@@ -1176,19 +1674,19 @@ module AccCounter<WIDTH: usize = 8, MAX_VAL: usize = 100>(
     domain sys(clk, rst_n);
 
     // 累加寄存器
-    reg acc:     UInt<WIDTH> init(0);
+    acc:     UInt<WIDTH> init(0);
     // 输出有效标志
-    reg valid_q: Bool init(false);
+    valid_q: Bool init(false);
 
     // 累加器主控逻辑
     area acc_ctrl {
-        wire is_max: Bool = (acc == MAX_VAL);
+        is_max: Bool = (acc == MAX_VAL);
         // 使能时累加或清零
         if en {
             if is_max {
                 acc = 0;
             } else {
-                acc = acc + din;
+                acc = (acc + din).trunc(WIDTH);
             }
         }
     }
@@ -1209,39 +1707,47 @@ module AccCounter<WIDTH: usize = 8, MAX_VAL: usize = 100>(
 "#;
         let v = compile_to_verilog("acc_counter.shdl", src);
 
-        // Header & parameters (deterministic, no timestamps)
+        // Header omits redundant `// Parameters:` when `#(parameter ...)` is emitted
         assert!(v.contains("// Generated by SimHDL v0.1 from acc_counter.shdl\n"));
-        assert!(v.contains("// Parameters: WIDTH = 8, MAX_VAL = 100\n"));
+        assert!(!v.contains("// Parameters:"));
 
-        // Preserved Chinese comments
-        assert!(v.contains("// 累加计数器模块\nmodule AccCounter ("));
-        assert!(v.contains("    // 系统时钟\n    input  wire       clk,"));
-        assert!(v.contains("    // 异步低有效复位\n    input  wire       rst_n,"));
-        assert!(v.contains("    // 累加寄存器\n    reg [7:0] acc;"));
-        assert!(v.contains("    // 输出有效标志\n    reg       valid_q;"));
+        // Parameterized IEEE 1364-2001 module header
+        assert!(v.contains(
+            "// 累加计数器模块\nmodule AccCounter #(\n    parameter WIDTH   = 8,\n    parameter MAX_VAL = 100\n) ("
+        ));
+
+        // Preserved Chinese comments & column-aligned parametric port list
+        assert!(v.contains("    // 系统时钟\n    input  wire             clk,"));
+        assert!(v.contains("    // 异步低有效复位\n    input  wire             rst_n,"));
+        assert!(v.contains(
+            "    input  wire             en,\n    input  wire [WIDTH-1:0] din,\n    output wire             tx_valid,\n    input  wire             tx_ready,\n    output wire [WIDTH-1:0] tx_data\n);"
+        ));
+
+        // ALL signals grouped at top of module with unified alignment
+        assert!(v.contains("    // 累加寄存器\n    reg  [WIDTH-1:0] acc;\n"));
+        assert!(v.contains("    // 输出有效标志\n    reg              valid_q;\n"));
+        assert!(v.contains("    wire             acc_ctrl_is_max;\n"));
+        let sig_pos = v.find("wire             acc_ctrl_is_max;").unwrap();
+        let area_pos = v.find("// Area: acc_ctrl — 累加器主控逻辑").unwrap();
+        assert!(sig_pos < area_pos);
+
         assert!(v.contains("    // Area: acc_ctrl — 累加器主控逻辑\n"));
         assert!(v.contains("    // 握手有效控制\n"));
         assert!(v.contains("            // 使能时累加或清零\n"));
 
-        // Column-aligned port list
-        assert!(v.contains(
-            "    input  wire       en,\n    input  wire [7:0] din,\n    output wire       tx_valid,\n    input  wire       tx_ready,\n    output wire [7:0] tx_data\n);"
-        ));
-
         // Exactly two separate always blocks
         assert_eq!(v.matches("always @(").count(), 2);
 
-        // Area acc_ctrl local wire & assign & reset only for `acc`
-        assert!(v.contains("    wire acc_ctrl_is_max;\n"));
-        assert!(v.contains("    assign acc_ctrl_is_max = acc == 8'd100;\n"));
+        // Parametric MAX_VAL comparison & parametric `{WIDTH{1'b0}}` reset/clear & clean `acc + din`
+        assert!(v.contains("    assign acc_ctrl_is_max = acc == MAX_VAL;\n"));
 
-        // Split the two always blocks and verify isolated resets
         let blocks: Vec<&str> = v.split("always @(").skip(1).collect();
         assert_eq!(blocks.len(), 2);
-        assert!(blocks[0].contains("acc <= 8'd0;"));
+        assert!(blocks[0].contains("acc <= {WIDTH{1'b0}};"));
+        assert!(blocks[0].contains("acc <= acc + din;"));
         assert!(!blocks[0].contains("valid_q <= 1'b0;"));
         assert!(blocks[1].contains("valid_q <= 1'b0;"));
-        assert!(!blocks[1].contains("acc <= 8'd0;"));
+        assert!(!blocks[1].contains("acc <= {WIDTH{1'b0}};"));
         assert!(blocks[1].contains("end else if (tx_ready) begin"));
 
         // Top-level continuous assigns
@@ -1294,8 +1800,8 @@ module RstTest(
     q_raw: out UInt<8>,
 ) {{
     domain sys(clk, {rst_name});
-    reg r_rst: UInt<8> next(din) init(0);
-    reg r_raw: UInt<8> next(din);
+    r_rst: UInt<8> next(din) init(0);
+    r_raw: UInt<8> next(din);
     q_rst = r_rst;
     q_raw = r_raw;
 }}
@@ -1310,14 +1816,12 @@ module RstTest(
                 v.contains(expected_if),
                 "case `{rst_spec}` missing `{expected_if}` in:\n{v}"
             );
-            // Also verify the resetless register produces a plain `always @(posedge clk) begin` without `if`
             assert!(
                 v.contains("    always @(posedge clk) begin\n        r_raw <= din;\n    end\n"),
                 "case `{rst_spec}` missing clean no-reset always block in:\n{v}"
             );
         }
 
-        // Also test a domain declared with no reset port at all
         let no_rst_src = r#"
 module FreeRun(
     clk: in Clock,
@@ -1325,7 +1829,7 @@ module FreeRun(
     q:   out UInt<4>,
 ) {
     domain free(clk);
-    reg r: UInt<4> next(d);
+    r: UInt<4> next(d);
     q = r;
 }
 "#;
@@ -1335,30 +1839,30 @@ module FreeRun(
     }
 
     #[test]
-    fn signed_arithmetic_sext_add_ext_shr_and_negative_lit() {
+    fn signed_arithmetic_resize_add_ext_shr_and_negative_lit() {
         let src = r#"
 module SignedUnit(
-    a:     in  SInt<8>,
-    b:     in  SInt<8>,
-    raw:   in  Bits<8>,
-    sum9:  out SInt<9>,
-    sum9c: out SInt<9>,
-    ext16: out SInt<16>,
-    ext_c: out SInt<16>,
-    asr:   out SInt<8>,
-    neg_c: out SInt<8>,
-    min_c: out SInt<8>,
-    min4:  out SInt<4>,
-    min1:  out SInt<1>,
+    a:      in  SInt<8>,
+    b:      in  SInt<8>,
+    raw:    in  Bits<8>,
+    sum9:   out SInt<9>,
+    sum9c:  out SInt<9>,
+    ext16:  out SInt<16>,
+    ext_c:  out SInt<16>,
+    asr:    out SInt<8>,
+    neg_c:  out SInt<8>,
+    min_c:  out SInt<8>,
+    min4:   out SInt<4>,
+    min1:   out SInt<1>,
     from_b: out SInt<8>,
-    tr4:   out SInt<4>,
+    tr4:    out SInt<4>,
 ) {
-    sum9   = a.add_ext(b);
-    sum9c  = (a + b).add_ext(b);
-    ext16  = a.sext(16);
-    ext_c  = (a + b).sext(16);
+    sum9   = a + b;
+    sum9c  = (a + b).trunc(8) + b;
+    ext16  = a.resize(16);
+    ext_c  = (a + b).trunc(8).resize(16);
     asr    = a >> 2;
-    neg_c  = a + (-8'sd5);
+    neg_c  = (a + (-8'sd5)).trunc(8);
     min_c  = -8'sd128;
     min4   = -4'sd8;
     min1   = -1;
@@ -1373,14 +1877,14 @@ module SignedUnit(
         assert!(v.contains("input  wire        [7:0]  raw,"));
         assert!(v.contains("output wire signed [15:0] ext16,"));
 
-        // Signal `.add_ext` uses $signed({a[7], a}) + $signed({b[7], b})
+        // Signal `+` emits full-precision $signed({a[7], a}) + $signed({b[7], b})
         assert!(v.contains("assign sum9 = $signed({a[7], a}) + $signed({b[7], b});"));
-        // Complex expression `.add_ext` uses legal Verilog-2001 context-width sign extension
+        // Complex expression `+` uses legal Verilog-2001 context-width sign extension
         assert!(v.contains("assign sum9c = ($signed(a + b) + 9'sd0) + $signed({b[7], b});"));
 
-        // Signal `.sext(16)` uses replication of sign bit
+        // Signal `.resize(16)` uses replication of sign bit
         assert!(v.contains("assign ext16 = $signed({{8{a[7]}}, a});"));
-        // Complex expression `.sext(16)` avoids illegal `(a + b)[7]`
+        // Complex expression `.resize(16)` avoids illegal `(a + b)[7]`
         assert!(v.contains("assign ext_c = ($signed(a + b) + 16'sd0);"));
 
         // Arithmetic right shift on SInt emits `>>>`
@@ -1414,19 +1918,19 @@ module SliceHelpers(
     tr_s:   out SInt<4>,
     cat_sl: out Bits<8>,
 ) {
-    sl1    = (a + b)[5:2];
-    sl2    = (a - b)[5:2];
-    bit0   = (a + b)[0];
+    sl1    = (a + b).trunc(8)[5:2];
+    sl2    = (a - b).trunc(8)[5:2];
+    bit0   = (a + b).trunc(8)[0];
     tr_u   = (a + b).trunc(4);
     tr_s   = (sa + sb).trunc(4);
-    cat_sl = {(a + b)[5:2], (a + b).trunc(4)};
+    cat_sl = {(a + b).trunc(8)[5:2], (a + b).trunc(4)};
 }
 "#;
         let v = compile_to_verilog("slice_helpers.shdl", src);
 
-        // Deduplicated function definitions: (8, 5, 2), (8, 3, 0), (8, 0, 0)
+        // Deduplicated function definitions: (8, 5, 2), (9, 3, 0), (8, 0, 0)
         assert_eq!(v.matches("function [3:0] bits_8_5_2;").count(), 1);
-        assert_eq!(v.matches("function [3:0] bits_8_3_0;").count(), 1);
+        assert_eq!(v.matches("function [3:0] bits_9_3_0;").count(), 1);
         assert_eq!(v.matches("function bits_8_0_0;").count(), 1);
         assert!(v.contains(
             "    function [3:0] bits_8_5_2;\n        input [7:0] val;\n        begin\n            bits_8_5_2 = val[5:2];\n        end\n    endfunction\n"
@@ -1439,9 +1943,13 @@ module SliceHelpers(
         assert!(v.contains("assign sl1 = bits_8_5_2(a + b);"));
         assert!(v.contains("assign sl2 = bits_8_5_2(a - b);"));
         assert!(v.contains("assign bit0 = bits_8_0_0(a + b);"));
-        assert!(v.contains("assign tr_u = bits_8_3_0(a + b);"));
-        assert!(v.contains("assign tr_s = $signed(bits_8_3_0(sa + sb));"));
-        assert!(v.contains("assign cat_sl = {bits_8_5_2(a + b), bits_8_3_0(a + b)};"));
+        assert!(v.contains("assign tr_u = bits_9_3_0({1'b0, a} + {1'b0, b});"));
+        assert!(v.contains(
+            "assign tr_s = $signed(bits_9_3_0($signed({sa[7], sa}) + $signed({sb[7], sb})));"
+        ));
+        assert!(v.contains(
+            "assign cat_sl = {bits_8_5_2(a + b), bits_9_3_0({1'b0, a} + {1'b0, b})};"
+        ));
 
         // Ensure functions appear before their call sites
         let fn_pos = v.find("function [3:0] bits_8_5_2;").unwrap();
@@ -1456,7 +1964,7 @@ module ScalarBitIdx(
     x: in  Bits<1>,
     y: out Bool,
 ) {
-    wire w: Bits<1> = x;
+    w: Bits<1> = x;
     y = x[0] && w[0];
 }
 "#;
@@ -1483,8 +1991,8 @@ module MulWidth(
 ) {
     prod  = a * b;
     cat_p = {a * b, c};
-    zxt_p = (a * b).zext(20);
-    sxt_p = (sa * sb).sext(20);
+    zxt_p = (a * b).resize(20);
+    sxt_p = (sa * sb).resize(20);
     eq_p  = (a * b) == (b * a);
 }
 "#;
@@ -1505,7 +2013,7 @@ module MulWidth(
     }
 
     #[test]
-    fn literal_bases_zext_unsigned_add_sub_ext_precedence_and_no_trailing_spaces() {
+    fn literal_bases_resize_unsigned_add_sub_ext_precedence_and_no_trailing_spaces() {
         let src = r#"
 module ExprShowcase(
     u:    in  UInt<8>,
@@ -1530,13 +2038,13 @@ module ExprShowcase(
     o_hx = 8'hFF;
     o_bn = 4'b1010;
     o_oc = 8'o77;
-    o_z1 = u.zext(9);
-    o_z4 = u.zext(12);
-    o_ae = u.add_ext(v);
-    o_se = u.sub_ext(v);
+    o_z1 = u.resize(9);
+    o_z4 = u.resize(12);
+    o_ae = u + v;
+    o_se = u - v;
     o_ls = u >> 2;
     o_un = s.as_uint();
-    o_pr = (u + v) - (u - v);
+    o_pr = ((u + v).trunc(8) - (u - v).trunc(8)).trunc(8);
     o_tr = (u + v).trunc(4);
     o_cc = {4'b0101, u};
     o_rp = {4{en}};
@@ -1555,7 +2063,7 @@ module ExprShowcase(
         assert!(v.contains("assign o_ls = u >> 2'd2;"));
         assert!(v.contains("assign o_un = $unsigned(s);"));
         assert!(v.contains("assign o_pr = u + v - (u - v);"));
-        assert!(v.contains("assign o_tr = bits_8_3_0(u + v);"));
+        assert!(v.contains("assign o_tr = bits_9_3_0({1'b0, u} + {1'b0, v});"));
         assert!(v.contains("assign o_cc = {4'b0101, u};"));
         assert!(v.contains("assign o_rp = {4{en}};"));
         assert!(v.contains("assign o_tn = en ? u : v;"));
@@ -1588,7 +2096,7 @@ module FsmCtrl(
     busy:  out Bool,
 ) {
     domain sys(clk, rst_n);
-    reg state: State init(State::Idle);
+    state: State init(State::Idle);
 
     area fsm {
         // 状态跳转
@@ -1658,7 +2166,7 @@ module RegFile(
     rdata: out UInt<8>,
 ) {
     domain sys(clk, rst_n);
-    reg mem: Vec<UInt<8>, 4> init(0);
+    mem: Vec<UInt<8>, 4> init(0);
 
     area write_port {
         if we {
@@ -1691,7 +2199,7 @@ module Leaf(
     q:   out UInt<8>,
 ) {
     domain sys(clk);
-    reg r: UInt<8> next(d);
+    r: UInt<8> next(d);
     q = r;
 }
 
@@ -1714,11 +2222,16 @@ module Top(
         assert!(v.contains("        .d   (din),\n"));
         assert!(v.contains("        .q   (dout)\n    );\n"));
 
-        // Zero-port module
+        // Zero-port non-parameterized module
         let empty_src = "module Empty() {}\n";
         let v_empty = compile_to_verilog("empty.shdl", empty_src);
         assert!(v_empty.contains("module Empty;\n"));
         assert!(v_empty.ends_with("\nendmodule\n"));
+
+        // Zero-port parameterized module
+        let empty_param_src = "module EmptyParam<W: usize = 8>() {}\n";
+        let v_empty_param = compile_to_verilog("empty_param.shdl", empty_param_src);
+        assert!(v_empty_param.contains("module EmptyParam #(\n    parameter W = 8\n);\n"));
     }
 
     #[test]
@@ -1738,10 +2251,10 @@ module MulIsolation(
     s_add: out SInt<16>,
 ) {
     bare  = a * b;
-    add_m = (a + b) * c;
+    add_m = (a + b).trunc(8) * c;
     not_m = (~a) * b;
     shl_m = (a << 1) * b;
-    s_add = (sa + sb) * sc;
+    s_add = (sa + sb).trunc(8) * sc;
 }
 "#;
         let v = compile_to_verilog("mul_iso.shdl", src);
@@ -1776,16 +2289,18 @@ module SintOneBit(
 module HelperCollision(
     a:           in  UInt<8>,
     b:           in  UInt<8>,
-    bits_8_3_0:  in  UInt<4>,
+    bits_9_3_0:  in  UInt<4>,
     out_val:     out UInt<4>,
 ) {
-    wire bits_8_3_0_fn: UInt<4> = bits_8_3_0;
-    out_val = (a + b).trunc(4) + bits_8_3_0_fn;
+    bits_9_3_0_fn: UInt<4> = bits_9_3_0;
+    out_val = ((a + b).trunc(4) + bits_9_3_0_fn).trunc(4);
 }
 "#;
         let v = compile_to_verilog("collision.shdl", src);
-        assert!(v.contains("    function [3:0] bits_8_3_0_fn2;\n"));
-        assert!(v.contains("assign out_val = bits_8_3_0_fn2(a + b) + bits_8_3_0_fn;"));
+        assert!(v.contains("    function [3:0] bits_9_3_0_fn2;\n"));
+        assert!(
+            v.contains("assign out_val = bits_9_3_0_fn2({1'b0, a} + {1'b0, b}) + bits_9_3_0_fn;")
+        );
     }
 
     #[test]
@@ -1842,6 +2357,306 @@ module Wide128(
         assert!(v.contains("        end\n        // second branch\n        else if (c2) begin\n"));
         assert!(v.contains("        end\n        // fallback branch\n        else begin\n"));
 
+        for (i, line) in v.lines().enumerate() {
+            assert!(
+                !line.ends_with(' ') && !line.ends_with('\t'),
+                "line {} has trailing whitespace: {:?}",
+                i + 1,
+                line
+            );
+        }
+    }
+
+    #[test]
+    fn trailing_comments_inst_direct_expr_and_param_overrides() {
+        let src = r#"
+module AccCounter<WIDTH: usize = 8, MAX_VAL: usize = 100>(
+    clk:   in  Clock,               // 全局系统时钟
+    rst_n: in  Reset(async, low),   // 异步低有效复位
+    en:    in  Bool,
+    din:   in  UInt<WIDTH>,
+    dout:  out UInt<WIDTH>,
+) {
+    domain sys(clk, rst_n);
+
+    acc: UInt<WIDTH> init(0);       // 累加值
+    flag: Bool = (acc == MAX_VAL);  // 上限标志
+
+    area main_ctrl {
+        if en {
+            if flag {
+                acc = 0;            // 清零
+            } else {
+                acc = (acc + din).trunc(WIDTH); // 累加
+            }
+        }
+    }
+
+    dout = acc;                     // 输出绑定
+}
+
+module Top(
+    clk:      in  Clock,            // 顶层时钟
+    rst_n:    in  Reset(async, low),
+    din_wide: in  UInt<16>,
+    dout_w:   out UInt<16>,
+) {
+    inst u_acc_wide = AccCounter<16, 255>(
+        clk   = clk,
+        rst_n = rst_n,
+        // 直接表达式绑定使能
+        en    = din_wide[0],        // 使能
+        din   = din_wide,
+        dout  = dout_w,             // 输出
+        // en = en_wide,
+    ); // 宽位宽实例
+}
+"#;
+        let mut sm = SourceMap::new();
+        let mut diags = DiagnosticBag::new();
+        let prog = load_from_str("top.shdl", src, &HashMap::new(), &mut sm, &mut diags);
+        assert!(!diags.has_errors(), "{}", diags.render_all(&sm));
+        let design = elaborate_program(&prog, &sm, None, &mut diags).expect("elaborate");
+        analyze_design(&design, &mut diags);
+        assert!(!diags.has_errors(), "{}", diags.render_all(&sm));
+
+        let acc_ir = design
+            .modules
+            .iter()
+            .find(|m| m.name == "AccCounter")
+            .expect("AccCounter");
+        let top_ir = design
+            .modules
+            .iter()
+            .find(|m| m.name == "Top")
+            .expect("Top");
+
+        let v_acc = emit_module(acc_ir);
+        let v_top = emit_module(top_ir);
+
+        // AccCounter: same-line trailing comments on ports, signals, stmts, assigns
+        assert!(v_acc.contains("    input  wire             clk,   // 全局系统时钟\n"));
+        assert!(v_acc.contains("    input  wire             rst_n, // 异步低有效复位\n"));
+        assert!(v_acc.contains("    input  wire             en,\n"));
+        assert!(v_acc.contains("    reg  [WIDTH-1:0] acc;  // 累加值\n"));
+        assert!(v_acc.contains("    wire             flag; // 上限标志\n"));
+        assert!(v_acc.contains("                acc <= {WIDTH{1'b0}}; // 清零\n"));
+        assert!(v_acc.contains("                acc <= acc + din; // 累加\n"));
+        assert!(v_acc.contains("    assign dout = acc; // 输出绑定\n"));
+
+        // Top: parameter overrides, direct `.en (din_wide[0])` without intermediate assign,
+        // inner connection comments, trailing_body_comments, and inst trailing_comment
+        assert!(v_top.contains("    input  wire        clk, // 顶层时钟\n"));
+        assert!(v_top.contains(
+            "    AccCounter #(\n        .WIDTH   (16),\n        .MAX_VAL (255)\n    ) u_acc_wide (\n"
+        ));
+        assert!(v_top.contains(
+            "        // 直接表达式绑定使能\n        .en    (din_wide[0]), // 使能\n"
+        ));
+        assert!(v_top.contains("        .dout  (dout_w)       // 输出\n"));
+        assert!(v_top.contains("        // en = en_wide,\n    ); // 宽位宽实例\n"));
+        assert!(!v_top.contains("assign "));
+
+        // Verify zero trailing whitespace on every line of both modules
+        for (tag, text) in [("AccCounter", &v_acc), ("Top", &v_top)] {
+            for (i, line) in text.lines().enumerate() {
+                assert!(
+                    !line.ends_with(' ') && !line.ends_with('\t'),
+                    "{tag} line {} has trailing whitespace: {:?}",
+                    i + 1,
+                    line
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn all_signals_declared_at_top_above_all_areas_and_always_blocks() {
+        let src = r#"
+module TopSignals(
+    clk:   in  Clock,
+    rst_n: in  Reset(async, low),
+    a:     in  UInt<8>,
+    b:     in  UInt<8>,
+    y:     out UInt<8>,
+) {
+    domain sys(clk, rst_n);
+    r: UInt<8> init(0);
+
+    area stage1 {
+        s1_sum: UInt<9> = a + b;
+        r = s1_sum.trunc(8);
+    }
+
+    area stage2 {
+        s2_inv: UInt<8> = ~r;
+        y = s2_inv;
+    }
+}
+"#;
+        let v = compile_to_verilog("top_sigs.shdl", src);
+        let pos_r = v.find("    reg  [7:0] r;\n").expect("r decl");
+        let pos_s1 = v.find("    wire [8:0] stage1_s1_sum;\n").expect("s1 decl");
+        let pos_s2 = v.find("    wire [7:0] stage2_s2_inv;\n").expect("s2 decl");
+        let pos_area1 = v.find("// Area: stage1").expect("stage1 banner");
+        let pos_always = v.find("always @(").expect("always block");
+
+        assert!(pos_r < pos_s1 && pos_s1 < pos_s2);
+        assert!(pos_s2 < pos_area1 && pos_area1 < pos_always);
+    }
+
+    #[test]
+    fn resize_trunc_round_and_sat_codegen() {
+        let src = r#"
+module WidthOps(
+    u8:      in  UInt<8>,
+    u8b:     in  UInt<8>,
+    s8:      in  SInt<8>,
+    s8b:     in  SInt<8>,
+    u2:      in  UInt<2>,
+    s2:      in  SInt<2>,
+    u_wide:  out UInt<12>,
+    s_wide:  out SInt<12>,
+    u_rl4:   out UInt<4>,
+    u_rl1:   out UInt<1>,
+    s_rl4:   out SInt<4>,
+    u_rl_c:  out UInt<4>,
+    u_tr4:   out UInt<4>,
+    u_rnd6:  out UInt<6>,
+    u_rnd2:  out UInt<2>,
+    u_rnd1:  out UInt<1>,
+    s_rnd6:  out SInt<6>,
+    s_rnd2:  out SInt<2>,
+    s_rnd1:  out SInt<1>,
+    u_sat6:  out UInt<6>,
+    u_sat7:  out UInt<7>,
+    u_sat1:  out UInt<1>,
+    s_sat6:  out SInt<6>,
+    s_sat7:  out SInt<7>,
+    s_sat2:  out SInt<2>,
+    s_sat1:  out SInt<1>,
+    s2_sat1: out SInt<1>,
+    u2_sat1: out UInt<1>,
+    s_rnd_c: out SInt<6>,
+    u_sat_c: out UInt<6>,
+) {
+    u_wide  = u8.resize(12);
+    s_wide  = s8.resize(12);
+    u_rl4   = u8.resize(4);
+    u_rl1   = u8.resize(1);
+    s_rl4   = s8.resize(4);
+    u_rl_c  = (u8 + u8b).resize(4);
+    u_tr4   = u8.trunc(4);
+    u_rnd6  = u8.round(6);
+    u_rnd2  = u8.round(2);
+    u_rnd1  = u8.round(1);
+    s_rnd6  = s8.round(6);
+    s_rnd2  = s8.round(2);
+    s_rnd1  = s8.round(1);
+    u_sat6  = u8.sat(6);
+    u_sat7  = u8.sat(7);
+    u_sat1  = u8.sat(1);
+    s_sat6  = s8.sat(6);
+    s_sat7  = s8.sat(7);
+    s_sat2  = s8.sat(2);
+    s_sat1  = s8.sat(1);
+    s2_sat1 = s2.sat(1);
+    u2_sat1 = u2.sat(1);
+    s_rnd_c = (s8 + s8b).round(6);
+    u_sat_c = (u8 + u8b).sat(6);
+}
+"#;
+        let v = compile_to_verilog("width_ops.shdl", src);
+
+        // resize widening (zero/sign ext)
+        assert!(v.contains("assign u_wide = {{4{1'b0}}, u8};"));
+        assert!(v.contains("assign s_wide = $signed({{4{s8[7]}}, s8});"));
+
+        // resize narrowing (drop low bits)
+        assert!(v.contains("assign u_rl4 = u8[7:4];"));
+        assert!(v.contains("assign u_rl1 = u8[7];"));
+        assert!(v.contains("assign s_rl4 = $signed(s8[7:4]);"));
+        assert!(v.contains("function [3:0] bits_9_8_5;"));
+        assert!(v.contains("assign u_rl_c = bits_9_8_5({1'b0, u8} + {1'b0, u8b});"));
+
+        // trunc (drop high bits)
+        assert!(v.contains("assign u_tr4 = u8[3:0];"));
+
+        // round (unsigned & signed: to >= 3, to == 2, to == 1)
+        assert!(v.contains(
+            "    function [5:0] round_u_8_6;\n        input [7:0] val;\n        begin\n            round_u_8_6 = val[7:2] + {{5{1'b0}}, val[1]};\n        end\n    endfunction\n"
+        ));
+        assert!(v.contains(
+            "    function [1:0] round_u_8_2;\n        input [7:0] val;\n        begin\n            round_u_8_2 = val[7:6] + {1'b0, val[5]};\n        end\n    endfunction\n"
+        ));
+        assert!(v.contains(
+            "    function round_u_8_1;\n        input [7:0] val;\n        begin\n            round_u_8_1 = val[7] + val[6];\n        end\n    endfunction\n"
+        ));
+        assert!(v.contains(
+            "    function signed [5:0] round_s_8_6;\n        input signed [7:0] val;\n        begin\n            round_s_8_6 = $signed(val[7:2]) + $signed({{5{1'b0}}, val[1]});\n        end\n    endfunction\n"
+        ));
+        assert!(v.contains(
+            "    function signed [1:0] round_s_8_2;\n        input signed [7:0] val;\n        begin\n            round_s_8_2 = $signed(val[7:6]) + $signed({1'b0, val[5]});\n        end\n    endfunction\n"
+        ));
+        assert!(v.contains(
+            "    function signed round_s_8_1;\n        input signed [7:0] val;\n        begin\n            round_s_8_1 = $signed(val[7]) + $signed(val[6]);\n        end\n    endfunction\n"
+        ));
+        assert!(v.contains("assign u_rnd6 = round_u_8_6(u8);"));
+        assert!(v.contains("assign u_rnd2 = round_u_8_2(u8);"));
+        assert!(v.contains("assign u_rnd1 = round_u_8_1(u8);"));
+        assert!(v.contains("assign s_rnd6 = round_s_8_6(s8);"));
+        assert!(v.contains("assign s_rnd2 = round_s_8_2(s8);"));
+        assert!(v.contains("assign s_rnd1 = round_s_8_1(s8);"));
+        assert!(v.contains("assign s_rnd_c = round_s_9_6($signed({s8[7], s8}) + $signed({s8b[7], s8b}));"));
+
+        // sat (unsigned: general, from == to + 1, to == 1, from == 2 && to == 1)
+        assert!(v.contains(
+            "    function [5:0] sat_u_8_6;\n        input [7:0] val;\n        begin\n            if (|val[7:6])\n                sat_u_8_6 = {6{1'b1}};\n            else\n                sat_u_8_6 = val[5:0];\n        end\n    endfunction\n"
+        ));
+        assert!(v.contains(
+            "    function [6:0] sat_u_8_7;\n        input [7:0] val;\n        begin\n            if (val[7])\n                sat_u_8_7 = {7{1'b1}};\n            else\n                sat_u_8_7 = val[6:0];\n        end\n    endfunction\n"
+        ));
+        assert!(v.contains(
+            "    function sat_u_8_1;\n        input [7:0] val;\n        begin\n            if (|val[7:1])\n                sat_u_8_1 = 1'b1;\n            else\n                sat_u_8_1 = val[0];\n        end\n    endfunction\n"
+        ));
+        assert!(v.contains(
+            "    function sat_u_2_1;\n        input [1:0] val;\n        begin\n            if (val[1])\n                sat_u_2_1 = 1'b1;\n            else\n                sat_u_2_1 = val[0];\n        end\n    endfunction\n"
+        ));
+
+        // sat (signed: general, from == to + 1, to == 2, to == 1, from == 2 && to == 1)
+        assert!(v.contains(
+            "    function signed [5:0] sat_s_8_6;\n        input signed [7:0] val;\n        begin\n            if (!val[7] && (|val[6:5]))\n                sat_s_8_6 = {1'b0, {5{1'b1}}};\n            else if (val[7] && !(&val[6:5]))\n                sat_s_8_6 = {1'b1, {5{1'b0}}};\n            else\n                sat_s_8_6 = $signed(val[5:0]);\n        end\n    endfunction\n"
+        ));
+        assert!(v.contains(
+            "    function signed [6:0] sat_s_8_7;\n        input signed [7:0] val;\n        begin\n            if (!val[7] && val[6])\n                sat_s_8_7 = {1'b0, {6{1'b1}}};\n            else if (val[7] && !val[6])\n                sat_s_8_7 = {1'b1, {6{1'b0}}};\n            else\n                sat_s_8_7 = $signed(val[6:0]);\n        end\n    endfunction\n"
+        ));
+        assert!(v.contains(
+            "    function signed [1:0] sat_s_8_2;\n        input signed [7:0] val;\n        begin\n            if (!val[7] && (|val[6:1]))\n                sat_s_8_2 = {1'b0, 1'b1};\n            else if (val[7] && !(&val[6:1]))\n                sat_s_8_2 = {1'b1, 1'b0};\n            else\n                sat_s_8_2 = $signed(val[1:0]);\n        end\n    endfunction\n"
+        ));
+        assert!(v.contains(
+            "    function signed sat_s_8_1;\n        input signed [7:0] val;\n        begin\n            if (!val[7] && (|val[6:0]))\n                sat_s_8_1 = 1'sb0;\n            else if (val[7] && !(&val[6:0]))\n                sat_s_8_1 = 1'sb1;\n            else\n                sat_s_8_1 = $signed(val[0]);\n        end\n    endfunction\n"
+        ));
+        assert!(v.contains(
+            "    function signed sat_s_2_1;\n        input signed [1:0] val;\n        begin\n            if (!val[1] && val[0])\n                sat_s_2_1 = 1'sb0;\n            else if (val[1] && !val[0])\n                sat_s_2_1 = 1'sb1;\n            else\n                sat_s_2_1 = $signed(val[0]);\n        end\n    endfunction\n"
+        ));
+
+        assert!(v.contains("assign u_sat6 = sat_u_8_6(u8);"));
+        assert!(v.contains("assign u_sat7 = sat_u_8_7(u8);"));
+        assert!(v.contains("assign u_sat1 = sat_u_8_1(u8);"));
+        assert!(v.contains("assign s_sat6 = sat_s_8_6(s8);"));
+        assert!(v.contains("assign s_sat7 = sat_s_8_7(s8);"));
+        assert!(v.contains("assign s_sat2 = sat_s_8_2(s8);"));
+        assert!(v.contains("assign s_sat1 = sat_s_8_1(s8);"));
+        assert!(v.contains("assign s2_sat1 = sat_s_2_1(s2);"));
+        assert!(v.contains("assign u2_sat1 = sat_u_2_1(u2);"));
+        assert!(v.contains("assign u_sat_c = sat_u_9_6({1'b0, u8} + {1'b0, u8b});"));
+
+        // Helper functions must appear before logic assigns
+        let sat_fn_pos = v.find("function signed sat_s_2_1;").unwrap();
+        let first_assign_pos = v.find("    assign u_wide").unwrap();
+        assert!(sat_fn_pos < first_assign_pos);
+
+        // Zero trailing whitespace
         for (i, line) in v.lines().enumerate() {
             assert!(
                 !line.ends_with(' ') && !line.ends_with('\t'),

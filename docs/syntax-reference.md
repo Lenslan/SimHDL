@@ -12,7 +12,7 @@
 4. [数据类型系统](#4-数据类型系统)
 5. [模块定义与参数化（`module`）](#5-模块定义与参数化module)
 6. [时钟域划分（`domain` / `on`）](#6-时钟域划分domain--on)
-7. [信号声明（`wire` / `reg`）](#7-信号声明wire--reg)
+7. [无关键字信号声明与类型推断](#7-无关键字信号声明与类型推断)
 8. [逻辑分组（`area`）与硬件语句](#8-逻辑分组area与硬件语句)
 9. [子模块例化（`inst`）](#9-子模块例化inst)
 10. [编译期元编程（`const` / `for` / `gen if`）](#10-编译期元编程const--for--gen-if)
@@ -28,12 +28,13 @@
 
 | 概念 | Verilog-2001 | SimHDL v0.1 |
 |---|---|---|
-| 组合信号 | 连续赋值用 `wire`，`always @(*)` 里必须写 `reg` | **统一写 `wire`**；后端按是否含分支自动生成 `assign` 或 `always @(*)`（并自动处理 Verilog 的 `reg`/`output reg`） |
-| 触发器（FF） | 手写 `reg` + `always @(posedge clk or negedge rst_n)` + 复位模板 | **统一写 `reg`**（可选 `init(...)`/`next(...)`/`next_when(...)`），归属时钟域，自动生成复位分支 |
-| 赋值语法 | `assign` / `=` / `<=` 三套语法易混 | **统一写 `=`**；Bundle 整包双向连接写 `<>` |
-| `always` 切分 | 手工拆分 | **按逻辑功能 `area` 独立切分**，绝不按时钟域合并成巨型 `always` |
-| 类型与位宽 | 弱类型，静默截断/补零，有符号易污染 | **严格显式**，禁止隐式跨类型转换与位宽静默截断 |
-| 注释 | 手写保留 | **`//` 行注释自动透传**到生成的 `.v` 对应声明、块、分支与语句处 |
+| 信号声明 | 必须手写 `wire` / `reg`，且 `always @(*)` 内组合信号还必须写成 `reg` | **零 `wire`/`reg` 关键字**：带 `init`/`next`/`next_when`/`asReg()` 自动判定为触发器（`reg`），其余自动判定为组合信号（`wire`）；支持单值绑定 `x = expr;` 隐式类型推断 |
+| 信号定义位置 | 习惯集中在端口列表下方统一定义 | 生成 Verilog 时自动将全部内部信号声明**统一聚合在模块端口下方**，按列对齐，绝不散落在逻辑旁 |
+| 赋值语法 | `assign` / `=` / `<=` 三套语法易混 | **统一写 `=`**；Bundle 整包双向连接写 `<>`；常用置位/清零支持 `.setWhen(c)` / `.clearWhen(c)` |
+| `always` 切分与覆盖 | 手工拆分，容易漏复位或写错多驱 | 按逻辑功能 `area` 独立切分；连续顶层控制流（如相邻多个 `if`）自动归并至同一 `always`（后者覆盖前者），跨块与子模块冲突仍严格报 `E201` |
+| 算术与位宽 | 弱类型，静默截断/补零，有符号易污染 | **严格显式**：`+`/`-` 默认返回 **`W + 1` 位**保留进/借位；提供 `.resize`/`.trunc`/`.round`/`.sat` 四大显式位宽变换，禁止隐式跨类型转换 |
+| 参数化模块 | `module #(parameter ...)` | 兼容 Verilog-2001 `parameter` 的泛型模块直接保留单个参数化 `.v` 模块，零冗余复制文件 |
+| 注释布局 | 手写保留 | 前置 `//` 注释与**同线行尾 `//` 注释**原样保持在对应位置，例化块内注释亦完整透传 |
 
 ---
 
@@ -41,14 +42,18 @@
 
 ### 2.1 注释规则
 
-- **行注释 `// ...`（直通到 Verilog）**：
-  写在模块、枚举、枚举项、Bundle、Bundle 字段、端口、`const`、`wire`、`reg`、`inst`、`area`、语句、`if`/`else if`/`else` 分支、`match` 分支之前的 `//` 注释，会自动原样输出到生成的 Verilog-2001 对应位置。
+- **前置行注释 `// ...`（直通到 Verilog）**：
+  写在模块、枚举、枚举项、Bundle、Bundle 字段、端口、`const`、信号声明、`inst`、`area`、语句、`if`/`else if`/`else` 分支、`match` 分支之前，以及 `inst (...)` 例化参数表内部的 `//` 注释（含被注释掉的端口绑定），均自动透传到生成的 Verilog-2001 对应位置。
+- **同线行尾注释 `// ...`（保持在同一行）**：
+  写在端口声明、信号声明、赋值语句末尾同一行的 `//` 注释，在生成的 Verilog 中**严格保持在同一行末尾**，并与同组声明对齐，不会错位落到下一行。
 - **块注释 `/* ... */`（仅源码内部注释）**：
   编译期跳过，不会输出到生成的 `.v` 文件中。
 
 ```rust
-// 这条注释会出现在生成的 Verilog 对应位置
-reg acc: UInt<8> init(0);
+clk:   in Clock,             // 系统时钟（生成在 Verilog 同一行）
+rst_n: in Reset(async, low), // 异步低有效复位（生成在 Verilog 同一行）
+// 8-bit 通道使能与输入（独立行注释保留在端口上方）
+en:    in Bool,
 
 /* 这条块注释仅留在 .shdl 源码中，不会输出到 .v */
 ```
@@ -57,15 +62,16 @@ reg acc: UInt<8> init(0);
 
 - 标识符匹配 `[A-Za-z_][A-Za-z0-9_]*`；单独的 `_` 保留用作 `match` 通配模式。
 - 标识符不能与 SimHDL 关键字冲突，展开后的 Verilog 名称也不能命中 IEEE 1364-2001 Verilog 保留字（编译期报 `E605`）。
+- `asReg`、`setWhen`、`clearWhen`、`cdc_sync` 为上下文语法/内置方法，不属于保留关键字。
 
-**全部 38 个 SimHDL 关键字：**
+**全部 36 个 SimHDL 关键字：**
 
 | 分类 | 关键字 |
 |---|---|
 | 顶层与模块 | `import`, `as`, `const`, `enum`, `bundle`, `module`, `inst` |
 | 方向与接口 | `in`, `out`, `master`, `slave` |
 | 时钟域与分组 | `domain`, `on`, `area` |
-| 信号与触发器 | `wire`, `reg`, `init`, `next`, `next_when` |
+| 触发器子句 | `init`, `next`, `next_when` |
 | 控制流与元编程 | `for`, `gen`, `if`, `else`, `match` |
 | 内置类型与属性 | `usize`, `Bool`, `Bits`, `UInt`, `SInt`, `Vec`, `Clock`, `Reset`, `async`, `sync`, `high`, `low` |
 | 布尔字面量 | `true`, `false` |
@@ -133,12 +139,12 @@ import "./chip_params.toml" as chip;
 
 | 类型 | 写法 | 位宽 | 允许出现的场合 | 支持运算 |
 |---|---|---|---|---|
-| 布尔 | `Bool` | 1 | 端口、`wire`、`reg` | `&&`, `\|\|`, `!`, `==`, `!=`（`if` 条件必须为 `Bool`） |
-| 位向量 | `Bits<W>` | `W >= 1` | 端口、`wire`、`reg` | `&`, `\|`, `^`, `~`, `<<`, `>>`, `==`, `!=`, 切片, 拼接（**禁止 `+ - * < >`**） |
-| 无符号整数 | `UInt<W>` | `W >= 1` | 端口、`wire`、`reg` | `+`, `-`, `*`, `&`, `\|`, `^`, `~`, `<<`, `>>`, `< <= > >= == !=`, 切片, 拼接 |
-| 有符号整数 | `SInt<W>` | `W >= 1` | 端口、`wire`、`reg` | 有符号 `+`, `-`, `*`, 一元 `-`, `&`, `\|`, `^`, `~`, `<<`, 算术右移 `>>`, `< <= > >= == !=` |
-| 时钟 | `Clock` | 1 | 仅端口、`domain` | 禁止用于 `wire`/`reg` 及数据运算 |
-| 复位 | `Reset(async\|sync, high\|low)` | 1 | 仅端口、`domain` | 两个属性可任意顺序书写；禁止用于 `wire`/`reg` 及数据运算 |
+| 布尔 | `Bool` | 1 | 端口、内部信号 | `&&`, `\|\|`, `!`, `==`, `!=`（`if` 条件必须为 `Bool`） |
+| 位向量 | `Bits<W>` | `W >= 1` | 端口、内部信号 | `&`, `\|`, `^`, `~`, `<<`, `>>`, `==`, `!=`, 切片, 拼接（**禁止 `+ - * < >`**） |
+| 无符号整数 | `UInt<W>` | `W >= 1` | 端口、内部信号 | `+`, `-`（返回 `W+1` 位）, `*`（返回 `W1+W2` 位）, `&`, `\|`, `^`, `~`, `<<`, `>>`, `< <= > >= == !=`, 切片, 拼接 |
+| 有符号整数 | `SInt<W>` | `W >= 1` | 端口、内部信号 | 有符号 `+`, `-`（返回 `W+1` 位）, `*`, 一元 `-`, `&`, `\|`, `^`, `~`, `<<`, 算术右移 `>>`, `< <= > >= == !=` |
+| 时钟 | `Clock` | 1 | 仅端口、`domain` | 禁止用于普通内部信号及数据运算 |
+| 复位 | `Reset(async\|sync, high\|low)` | 1 | 仅端口、`domain` | 两个属性可任意顺序书写；禁止用于普通内部信号及数据运算 |
 
 ### 4.2 枚举（`enum`）
 
@@ -181,13 +187,13 @@ bundle DualChannel<W: usize = 8> {
 
 - 字段方向：普通字段用 `in`/`out`，嵌套 Bundle 字段用 `master`/`slave`。
 - 作为**模块端口**使用时，必须用 `master`（保持原方向）或 `slave`（翻转全部字段方向，嵌套 `slave` 二次翻转自动还原）。
-- 作为**模块内部信号**使用时（如 `wire bus: Handshake<8>;`），无需方向关键字，可通过 `bus.valid` 访问字段或用 `<>` 整包连接。
+- 作为**模块内部信号**使用时（如 `bus: Handshake<8>;`），无需方向关键字，可通过 `bus.valid` 访问字段或用 `<>` 整包连接。
 
 ### 4.4 定长硬件数组（`Vec<T, N>`）
 
 ```rust
-wire taps: Vec<SInt<18>, 4>;
-reg  mem:  Vec<UInt<16>, DEPTH> init(0);
+taps: Vec<SInt<18>, 4>;
+mem:  Vec<UInt<16>, DEPTH> init(0);
 ```
 
 - `N` 必须为编译期正整数（`>= 1`）。
@@ -199,19 +205,29 @@ reg  mem:  Vec<UInt<16>, DEPTH> init(0);
 ## 5. 模块定义与参数化（`module`）
 
 ```rust
-// 模块前置注释会保留到 Verilog module 上方
+// 参数化握手累加计数器模块
 module AccCounter<WIDTH: usize = 8, MAX_VAL: usize = 100>(
-    clk:   in Clock,
-    rst_n: in Reset(async, low),
-    en:    in Bool,
-    din:   in UInt<WIDTH>,
-    tx:    master Handshake<WIDTH>,
+    clk:   in     Clock,             // 系统时钟
+    rst_n: in     Reset(async, low), // 异步低有效复位
+    en:    in     Bool,              // 累加使能信号
+    din:   in     UInt<WIDTH>,       // 输入增量数据
+    tx:    master Handshake<WIDTH>,  // 下游握手输出接口
 ) {
-    // 模块体：domain / const / wire / reg / inst / area / on / for / gen if / 语句
+    // 模块体：domain / const / 信号声明 / inst / area / on / for / gen if / 语句
 }
 ```
 
-- **泛型参数**：`<NAME: usize [= default_expr], ...>`；无参数时省略 `<...>`。
+- **泛型参数与 Verilog `parameter` 生成**：
+  - 语法：`<NAME: usize [= default_expr], ...>`；无参数时省略 `<...>`。
+  - 当泛型参数均可用于标准 Verilog-2001 `parameter`（例如端口/信号位宽 `[WIDTH-1:0]`、比较阈值 `MAX_VAL`、同宽进位丢弃 `(acc + din).trunc(WIDTH)` 等）时，编译器**直接生成单个参数化 Verilog 模块**：
+    ```verilog
+    module AccCounter #(
+        parameter WIDTH   = 8,
+        parameter MAX_VAL = 100
+    ) ( ... );
+    ```
+    所有不同参数的例化共享同一个 `.v` 文件并通过 `#(.WIDTH (16), .MAX_VAL (255))` 覆写参数；同时编译器仍会对每一组具体例化参数执行完整的位宽溢出与静态检查！
+  - 仅当参数引起结构级编译期展开差异（如 `clog2(DEPTH)`、数组长度、`for` 循环展开次数、`gen if` 条件）时，才按需回退为具体参数特化。
 - **端口方向合法性**：
   - `in` / `out`：仅用于标量、`Clock`、`Reset`、`Vec<标量, N>`。
   - `master` / `slave`：仅用于 `bundle` 或 `Vec<bundle, N>`。
@@ -232,8 +248,8 @@ domain free_run(clk);
 
 ### 归属规则（零隐式歧义）
 
-1. **单时钟域模块**：模块仅声明 1 个 `domain` 时，所有 `reg` 声明与赋值自动归属该域，无需重复书写时钟与复位。
-2. **多时钟域模块**：模块声明 **2 个及以上** `domain` 时，编译器**禁止隐式默认域**——所有 `reg` 声明及对 `reg` 的赋值必须显式写在 `on <domain_name> { ... }` 代码块内（否则报 `E602`）。
+1. **单时钟域模块**：模块仅声明 1 个 `domain` 时，所有触发器声明与赋值自动归属该域，无需重复书写时钟与复位。
+2. **多时钟域模块**：模块声明 **2 个及以上** `domain` 时，编译器**禁止隐式默认域**——所有触发器声明及对其的赋值必须显式写在 `on <domain_name> { ... }` 代码块内（否则报 `E602`）。
 3. **跨时钟域检查（CDC）**：若 `dom_a` 寄存器的值（或经组合逻辑传播后的信号）直接进入 `dom_b` 寄存器的赋值或条件判断，编译期报 `E501`；设计同步器时使用显式 `cdc_sync(sig)` 放行。
 
 ```rust
@@ -241,7 +257,7 @@ domain src_dom(src_clk, src_rst_n);
 domain dst_dom(dst_clk, dst_rst_n);
 
 on src_dom {
-    reg src_flag: Bool init(false);
+    src_flag: Bool init(false);
     area src_toggle {
         if src_pulse {
             src_flag = !src_flag;
@@ -251,86 +267,134 @@ on src_dom {
 
 on dst_dom {
     // 显式标注同步器入口，通过 CDC 检查
-    reg sync_ff1: Bool next(cdc_sync(src_flag)) init(false);
-    reg sync_ff2: Bool next(sync_ff1) init(false);
+    sync_ff1: Bool next(cdc_sync(src_flag)) init(false);
+    sync_ff2: Bool next(sync_ff1) init(false);
+    // 无复位边沿延迟寄存器（演示 asReg()）
+    sync_dly: Bool asReg();
+    area dst_edge {
+        sync_dly = sync_ff2;
+    }
 }
 ```
 
 ---
 
-## 7. 信号声明（`wire` / `reg`）
+## 7. 无关键字信号声明与类型推断
 
-### 7.1 组合线网 `wire`
+SimHDL **彻底移除了 `wire` 与 `reg` 关键字**，通过声明子句直观区分组合信号与触发器：
+
+### 7.1 组合信号（自动判定为 `wire`）
+
+1. **显式类型声明**（不含任何寄存器子句）：
+   ```rust
+   next_state: FsmState;                 // 先声明，后续在逻辑块/语句中驱动
+   coeff:      SInt<DATA_W> = cfg.coeffs[i]; // 声明并直接赋值
+   tap_ext:    Vec<SInt<18>, 4>;         // 组合数组
+   ```
+2. **隐式类型推断绑定**（仅类型推断，绝无隐式类型转换）：
+   当 `name = expr;` 左侧的 `name` 在当前作用域中尚未声明，且右侧 `expr` 具有唯一确定的具体硬件类型时，编译器自动将 `name` 声明为该类型的组合信号：
+   ```rust
+   is_max  = (acc == MAX_VAL);    // 自动推断为 Bool
+   prod    = din[i] * coeff;      // 自动推断为 SInt<16>
+   sum_lo  = tap_ext[0] + tap_ext[1]; // 自动推断为 SInt<19>
+   acc_sum = sum_lo + sum_hi;     // 自动推断为 SInt<20>
+   ```
+   - 若右侧本身无确定类型（例如裸整数字面量 `x = 0;`），仍需显式标注类型（`x: UInt<8> = 0;`），避免任何位宽猜测。
+   - 若 `name` 已在当前作用域或外层模块中声明，则 `name = expr;` 表示对已有信号的普通驱动赋值。
+
+- 任何组合信号必须有且仅有一处有效驱动源（否则报 `E301` 未驱动或 `E201` 多驱）。
+- 同一 `area` 内允许先设默认值（`y: UInt<8> = 0;` 或 `y = 0;`）后再跟 `if en { y = 1; }`，自动合并进该 `area` 的 `always @(*)` 并保持声明顺序。
+
+### 7.2 触发器（自动判定为 `reg`）
+
+凡是带有 `init(...)`、`next(...)`、`next_when(...)` 或 `asReg()` 任一子句的信号声明，自动识别为时钟域触发器（`reg`）：
 
 ```rust
-wire next_state: FsmState;             // 先声明，后续在逻辑块/语句中驱动
-wire is_max: Bool = (acc == MAX_VAL);  // 声明并直接赋值
-```
-
-- 任何 `wire` 必须有且仅有一处有效驱动源（否则报 `E301` 未驱动或 `E201` 多驱）。
-- 同一 `area` 内允许 `wire y: UInt<8> = 0;` 后再跟 `if en { y = 1; }`（先设默认值再条件覆盖，自动合并进该 `area` 的 `always @(*)` 并保持声明顺序）。
-
-### 7.2 触发器 `reg`
-
-```rust
-reg pipe_raw: UInt<8>;                                // 1. 无复位寄存器
-reg acc:      UInt<8> init(0);                        // 2. 带复位值寄存器
-reg d1:       UInt<8> next(din);                      // 3. 无复位打一拍（RegNext）
-reg d2:       UInt<8> next(d1) init(0);               // 4. 带复位打一拍
-reg latched:  UInt<8> next_when(en, din) init(0);     // 5. 带使能打一拍（RegNextWhen）
-reg d3:       UInt<8> init(0) next(din);              // init 与 next/next_when 顺序任意
+pipe_raw: UInt<8> asReg();                        // 1. 无复位触发器（asReg 显式标记）
+acc:      UInt<8> init(0);                        // 2. 带复位值触发器
+d1:       UInt<8> next(din);                      // 3. 无复位打一拍（RegNext）
+d2:       UInt<8> next(d1) init(0);               // 4. 带复位打一拍
+latched:  UInt<8> next_when(en, din) init(0);     // 5. 带使能打一拍（RegNextWhen）
+d3:       UInt<8> init(0) next(din);              // init / next / next_when / asReg 顺序任意
 ```
 
 - `init(...)` 的表达式必须是编译期常量（整数、布尔、枚举项、带位宽字面量、常量拼接/复制），且在无复位时钟域中使用会报 `E603`。
 - 使用了 `next(...)` 或 `next_when(...)` 的寄存器会自动生成一个紧凑独立的 `always` 块，后续不可再对其赋值（否则报 `E201` 多驱）。
+- 不可在一条声明中同时混写组合绑定 `= expr` 与寄存器子句（报 `E002`）。
 
 ---
 
 ## 8. 逻辑分组（`area`）与硬件语句
 
-### 8.1 `area` 的语义与命名
+### 8.1 `area` 的语义、命名与外部访问
 
 ```rust
 // 具名 area：
-// 1. 内部局部信号自动加前缀 acc_ctrl_（如 acc_ctrl_is_max）
+// 1. 内部局部信号在 Verilog 中自动加前缀 acc_ctrl_（如 acc_ctrl_is_max）
 // 2. 逻辑归入该 area 专属的独立 Verilog 区块与 always 块
+// 3. 外部可通过 acc_ctrl.<sig> 读取该 area 内部定义的信号
 area acc_ctrl {
-    wire is_max: Bool = (acc == MAX_VAL);
+    is_max = (acc == MAX_VAL);
     if en {
         if is_max {
             acc = 0;
         } else {
-            acc = acc + din;
+            acc = (acc + din).trunc(WIDTH);
         }
     }
 }
 
-// 匿名 area：仅做逻辑分组与 independent always 切分，不加前缀
+// 外部访问具名 area 内变量（生成 assign tx_valid = acc_ctrl_is_max;）
+tx.valid = acc_ctrl.is_max;
+
+// 匿名 area：仅做逻辑分组与独立 always 切分，不加前缀
 area {
-    if en {
-        valid_q = true;
-    } else if tx.ready {
-        valid_q = false;
-    }
+    valid_q.setWhen(en);
+    valid_q.clearWhen(tx.ready);
 }
 ```
 
 - 不允许在 `area` 内部再嵌套 `area`（报 `E100`）。
-- 单个 `area` 内可同时写局部 `wire` 逻辑和 `reg` 逻辑，后端会在同一个 `area` 标题下**自动分离**组合部分（`assign`/`always @(*)`）和时序部分（`always @(posedge ...)`），绝不混在同一个 `always` 中。
-- 若同一 `area` 内混用了“带 `init` 的 `reg`”与“无 `init` 的 `reg`”，编译器会发出 `W601` 警告并自动拆分为两个独立的 `always` 块，避免综合出多余复位 MUX。
-- 顶层（`area` 之外）的每条语句彼此独立：简单 `wire` 赋值各自生成 `assign`，独立控制块各自生成独立 `always`（两条顶层 `y = a; y = b;` 会报 `E201` 多驱，绝不会静默合并）。
+- 外部访问 `area_name.sig` 若引用不存在的字段名，编译期报 `E101`。
+- 单个 `area` 内可同时写局部组合信号逻辑和触发器逻辑，后端会在同一个 `area` 标题下**自动分离**组合部分（`assign`/`always @(*)`）和时序部分（`always @(posedge ...)`），绝不混在同一个 `always` 中。
+- 若同一 `area` 内混用了“带 `init` 的触发器”与“无 `init` 的触发器”，编译器会发出 `W601` 警告并自动拆分为两个独立的 `always` 块，避免综合出多余复位 MUX。
 
-### 8.2 支持的硬件语句
+### 8.2 连续顶层控制流覆盖规则（2B 语义）与多驱判定
+
+在模块顶层（`area` 之外）书写相邻的硬件控制流语句（`if` / `match` / `.setWhen` / `.clearWhen`）驱动同一信号时，编译器将其归并入**同一个 `always` 块**，遵循硬件顺序赋值语义（**后面的条件覆盖前面的条件**），**不报 `E201`**：
+
+```rust
+// 相邻顶层 if 驱动同一寄存器：自动合并为单个 always 块（底覆顶，零 E201）
+if en {
+    valid_q = true;
+}
+if tx.ready {
+    valid_q = false;
+}
+```
+
+以下场景**仍然严格报 `E201`（多驱冲突，双位置高亮）**：
+- 跨不同 `area` 驱动同一信号；
+- 同一寄存器既使用 `next(...)`/`next_when(...)` 又在过程块中被赋值；
+- 顶层两条普通直连赋值 `y = a; y = b;` 驱动同一线网；
+- 两个子模块输出端口（或子模块输出与赋值语句）驱动同一信号。
+
+### 8.3 支持的硬件语句
 
 1. **直接赋值**：`lhs = rhs;`
    - `lhs` 可为信号、Bundle 字段（`tx.data`）、子模块输入端口（`u_sub.din`）、数组元素（`mem[waddr]`）或单比特索引。
    - 禁止向模块 `in` 端口赋值（`E601`）。
-2. **Bundle 整包连接**：`lhs <> rhs;`
-   - 递归匹配两端 Bundle 结构，按字段 `in`/`out` 极性自动生成双向连线；结构或 `Reset` 属性不匹配报 `E107`。
-3. **条件分支**：`if cond { ... } else if cond2 { ... } else { ... }`
+2. **置位 / 清零快捷方法**：`sig.setWhen(cond);` / `sig.clearWhen(cond);`
+   - `setWhen(cond)`：支持 `Bool`（置 `true`）、`Bits<W>` / `UInt<W>`（置全 `1`）。
+   - `clearWhen(cond)`：支持 `Bool`（清 `false`）、`Bits<W>` / `UInt<W>` / `SInt<W>`（清 `0`）。
+   - 支持链式调用：`valid_q.setWhen(en).clearWhen(tx.ready);`（按从左到右顺序执行，条件同时为真时后者覆盖前者）。
    - `cond` 必须为 `Bool`。
-   - 对 `wire` 赋值时，若无前置默认值且缺少 `else` 分支，编译期报 `E302`（潜在 Latch）。
-4. **模式匹配**：
+3. **Bundle 整包连接**：`lhs <> rhs;`
+   - 递归匹配两端 Bundle 结构，按字段 `in`/`out` 极性自动生成双向连线；结构或 `Reset` 属性不匹配报 `E107`。
+4. **条件分支**：`if cond { ... } else if cond2 { ... } else { ... }`
+   - `cond` 必须为 `Bool`。
+   - 对组合信号赋值时，若无前置默认值且缺少 `else` 分支，编译期报 `E302`（潜在 Latch）。
+5. **模式匹配**：
    ```rust
    match state {
        FsmState::Idle => {
@@ -349,32 +413,37 @@ area {
    }
    ```
    - 分支间的逗号 `,` 可省略。
-   - 组合逻辑中对 `wire` 赋值时，要求无前置默认值的情况下 `match` 必须穷尽（包含 `_` 通配符，或完整覆盖所有 `enum` 项 / `Bool` 真假 / `<= 8`-bit 全部值），否则报 `E302`（潜在 Latch）。
+   - 组合逻辑中对组合信号赋值时，要求无前置默认值的情况下 `match` 必须穷尽（包含 `_` 通配符，或完整覆盖所有 `enum` 项 / `Bool` 真假 / `<= 8`-bit 全部值），否则报 `E302`（潜在 Latch）。
 
 ---
 
 ## 9. 子模块例化（`inst`）
 
 ```rust
-wire ch0_bus: Handshake<8>;
-
 // 方式 1：内联绑定端口（标量用 =，Bundle 用 <>）
-inst u_fast = AccCounter<8, 100>(
+inst u_acc_narrow = AccCounter<8, 100>(
     clk   = clk,
     rst_n = rst_n,
-    en    = en_fast,
-    din   = din_fast,
-    tx    <> ch0_bus,
+    en    = en_narrow,
+    din   = din_narrow,
+    tx    <> tx_narrow,
 );
 
-// 方式 2：也可在例化之后通过 u_fast.<port> 读写或连接
-// u_fast.en = en_fast;
-// u_fast.tx <> ch0_bus;
-// wire v: Bool = u_fast.tx.valid;
+// 方式 2：例化体内保留注释，例化后再通过 u_acc_wide.<port> 单独绑定
+inst u_acc_wide = AccCounter<16, 255>(
+    clk   = clk,
+    rst_n = rst_n,
+    // en  = en_wide,
+    // din = din_wide,
+    // tx  <> tx_wide,
+);
+tx_wide <> u_acc_wide.tx;
+u_acc_wide.din = din_wide;
+u_acc_wide.en  = din_wide[0];
 ```
 
-- 直接绑定到已有端口/信号或通过 `<>` 直连已有 Bundle 时，**不生成任何多余中间连线**，直接输出 `.tx_valid (ch0_bus_valid)`。
-- 传入复杂表达式（如 `din = a + b`）或通过 `u_fast.port` 访问未内联绑定的端口时，自动创建语义清晰的 `u_fast_<port>` 连线。
+- **零多余中间 `assign`**：无论是内联绑定还是例化后的 `u_acc_wide.din = din_wide;`、`u_acc_wide.en = din_wide[0];`、`tx_wide <> u_acc_wide.tx;`，只要端口未被外部多处读取，编译器全部直接内联到 Verilog 端口连接列表（生成 `.en (din_wide[0])`、`.din (din_wide)`、`.tx_valid (tx_wide_valid)`），**不生成任何冗余中间 `wire` 或 `assign`**。
+- **例化内注释直通**：写在 `inst (...)` 括号内的单行注释（包括被注释掉的绑定行）完整透传到生成的 Verilog 例化体内。
 - 子模块的所有输入方向端口必须被驱动且仅驱动一次（未连报 `E301`，重复绑定报 `E201`）。
 
 ---
@@ -401,9 +470,9 @@ const USE_PIPE: Bool  = cfg.enable_pipe;
 for i in 0..NUM_TAPS {
     // 模块级包裹具名 area：自动展开为 tap_0, tap_1, tap_2, tap_3 并附注释 // [i = 0]
     area tap {
-        wire coeff: SInt<8> = cfg.coeffs[i];
-        wire prod:  SInt<16> = din * coeff;
-        tap_ext[i] = prod.sext(18);
+        coeff: SInt<8> = cfg.coeffs[i];
+        prod = din[i] * coeff;
+        tap_ext[i] = prod.resize(18);
     }
 }
 
@@ -412,18 +481,18 @@ for i in 0..=3 { ... }
 ```
 
 - `for` 既可用于模块顶层（展开信号、子模块例化、`area`），也可用于 `area`/`if`/`match` 内部（在同一 `always` 块内展开语句）。
-- 循环体内部声明的 `wire`/`reg`/`inst`/具名 `area` 会自动附带循环变量下标后缀（如 `tap_0_coeff`、`w_0`、`u_ch_0`），保证展开后名称唯一、可读且零冲突。
+- 循环体内部声明的信号/`inst`/具名 `area` 会自动附带循环变量下标后缀（如 `tap_0_coeff`、`w_0`、`u_ch_0`），保证展开后名称唯一、可读且零冲突。
 
 ### 10.3 编译期条件生成 `gen if`
 
 ```rust
 gen if cfg.enable_pipe {
-    reg pipe_sum: SInt<18> next(sum) init(0);
-    dout = pipe_sum.trunc(16);
+    pipe_sum: SInt<ACC_W> next(acc_sum) init(0);
+    dout = pipe_sum.round(PROD_W);
 } else gen if cfg.bypass {
-    dout = din.sext(16);
+    dout = din[0].resize(PROD_W);
 } else {
-    dout = sum.trunc(16);
+    dout = acc_sum.sat(PROD_W);
 }
 ```
 
@@ -439,10 +508,10 @@ gen if cfg.enable_pipe {
 | 优先级 | 运算符 / 语法 | 结合性 | 说明 |
 |---:|---|---|---|
 | 1（最高） | 字面量、`true`/`false`、`Enum::Var`、`func(...)`、`(e)`、`{a, b}`、`{N{a}}` | — | 初级表达式、拼接、复制 |
-| 2 | `e.field`、`e.method(...)`、`e[i]`、`e[hi:lo]` | 左结合 | 后缀访问、方法、索引、切片 |
+| 2 | `e.field`、`e.method(...)`、`e[i]`、`e[hi:lo]` | 左结合 | 后缀访问（含 `area.sig`）、方法、索引、切片 |
 | 3 | `!e`、`~e`、`-e` | 右结合 | 逻辑非（`Bool`）、按位取反、算术取负（`SInt`） |
 | 4 | `*` | 左结合 | 乘法（结果位宽 `W1 + W2`） |
-| 5 | `+`、`-` | 左结合 | 等宽加减法（结果位宽 `W`，回绕） |
+| 5 | `+`、`-` | 左结合 | 等宽加减法（**结果位宽 `W + 1`**，完整保留进/借位） |
 | 6 | `<<`、`>>` | 左结合 | 移位（`SInt` 的 `>>` 为算术右移 `>>>`） |
 | 7 | `<`、`<=`、`>`、`>=` | 左结合 | 大小比较（`UInt`/`SInt` → `Bool`） |
 | 8 | `==`、`!=` | 左结合 | 相等比较（任意同标量类型 → `Bool`） |
@@ -457,8 +526,7 @@ gen if cfg.enable_pipe {
 
 | 运算 | 操作数要求 | 结果类型与位宽 |
 |---|---|---|
-| `a + b` / `a - b` | 同为 `UInt<W>` 或同为 `SInt<W>`（等宽） | `UInt<W>` / `SInt<W>`（同宽回绕） |
-| `a.add_ext(b)` / `a.sub_ext(b)` | 同为 `UInt<W>` 或同为 `SInt<W>`（等宽） | `UInt<W+1>` / `SInt<W+1>`（全精度进/借位） |
+| `a + b` / `a - b` | 同为 `UInt<W>` 或同为 `SInt<W>`（等宽） | **`UInt<W + 1>` / `SInt<W + 1>`**（保留进/借位；若需同宽回绕请显式写 `(a + b).trunc(W)`） |
 | `a * b` | 同为 `UInt`（`W1`, `W2`）或同为 `SInt`（`W1`, `W2`） | `UInt<W1 + W2>` / `SInt<W1 + W2>` |
 | `a << k` / `a >> k` | `a` 为 `Bits`/`UInt`/`SInt`；`k` 为常量 `0 <= k < W` 或硬件 `UInt<K>` | 与 `a` 相同（`W` 位） |
 | `a & b` / `a \| b` / `a ^ b` | 同类型且等宽（`Bits`/`UInt`/`SInt`） | 与操作数相同 |
@@ -468,19 +536,20 @@ gen if cfg.enable_pipe {
 | `{a, b, ...}` | 各元素位宽明确（不可为空） | `Bits<Wa + Wb + ...>` |
 | `{N{a}}` / `{N{a, b}}` | `N` 为编译期正整数（`>= 1`） | `Bits<N * W>` |
 
-### 11.3 显式类型转换与位宽调整方法
+### 11.3 显式类型转换与四大位宽调整方法（1B 语义）
 
-| 方法 | 适用接收者类型 | 约束 | 返回类型 |
+| 方法 | 适用接收者类型 | 约束 | 行为与返回类型 |
 |---|---|---|---|
-| `.as_bits()` | `Bool`, `Bits`, `UInt`, `SInt`, `enum` | — | `Bits<W>` |
-| `.as_uint()` | `Bool`, `Bits`, `UInt`, `SInt`, `enum` | — | `UInt<W>`（`SInt` 转时自动加 `$unsigned`） |
-| `.as_sint()` | `Bool`, `Bits`, `UInt`, `SInt` | — | `SInt<W>`（非 `SInt` 转时自动加 `$signed`） |
-| `.as_bool()` | `Bool`, `Bits<1>`, `UInt<1>`, `SInt<1>` | 必须 `W == 1`（否则 `E106`） | `Bool` |
-| `.zext(N)` | `Bits<W>`, `UInt<W>` | 编译期常量 `N >= W`（否则 `E106`） | `Bits<N>` / `UInt<N>`（高位补零） |
-| `.sext(N)` | `SInt<W>` | 编译期常量 `N >= W`（否则 `E106`） | `SInt<N>`（符号位扩展） |
-| `.trunc(N)` | `Bits<W>`, `UInt<W>`, `SInt<W>` | 编译期常量 `1 <= N <= W`（否则 `E106`） | 同族 `N` 位（保留低 `N` 位） |
-| `.resize(N)` | `Bits<W>`, `UInt<W>`, `SInt<W>` | 编译期常量 `N >= 1`（否则 `E106`） | `N > W` 自动零/符号扩展，`N < W` 显式截断 |
-| `.add_ext(b)` / `.sub_ext(b)` | `UInt<W>`, `SInt<W>` | `b` 与接收者同类型等宽 | `UInt<W+1>` / `SInt<W+1>` |
+| `.as_bits()` | `Bool`, `Bits`, `UInt`, `SInt`, `enum` | — | 转为 `Bits<W>` |
+| `.as_uint()` | `Bool`, `Bits`, `UInt`, `SInt`, `enum` | — | 转为 `UInt<W>`（`SInt` 自动加 `$unsigned`） |
+| `.as_sint()` | `Bool`, `Bits`, `UInt`, `SInt` | — | 转为 `SInt<W>`（非 `SInt` 自动加 `$signed`） |
+| `.as_bool()` | `Bool`, `Bits<1>`, `UInt<1>`, `SInt<1>` | 必须 `W == 1`（否则 `E106`） | 转为 `Bool` |
+| `.resize(N)` | `Bits<W>`, `UInt<W>`, `SInt<W>` | 编译期常量 `N >= 1`（否则 `E106`） | **`N > W` 自动扩展**（`UInt`/`Bits` 补零、`SInt` 符号扩展）；**`N < W` 截去低位**（保留高位 `[W-1 : W-N]`）；`N == W` 不变 |
+| `.trunc(N)` | `Bits<W>`, `UInt<W>`, `SInt<W>` | 编译期常量 `1 <= N <= W`（否则 `E106`） | **截去高位**（保留低 `N` 位 `[N-1 : 0]`，如 `(acc + din).trunc(WIDTH)`） |
+| `.round(N)` | `UInt<W>`, `SInt<W>` | 编译期常量 `1 <= N <= W`（否则 `E106`） | **舍入截低位**（对被丢弃低 `W-N` 位的最高位执行 half-up 舍入，自动生成去重 Verilog `function round_{u|s}_{W}_{N}`） |
+| `.sat(N)` | `UInt<W>`, `SInt<W>` | 编译期常量 `1 <= N <= W`（否则 `E106`） | **饱和截高位**（高位溢出时钳位至目标范围 `[0, 2^N-1]` 或 `[-2^(N-1), 2^(N-1)-1]`，自动生成去重 Verilog `function sat_{u|s}_{W}_{N}`） |
+
+> 旧版 `.zext()` / `.sext()` / `.add_ext()` / `.sub_ext()` 已正式移除（调用将报 `E106`）：扩展统一使用 `.resize(N)`，全精度加减直接使用 `+` / `-`。
 
 ### 11.4 特殊硬件函数
 
@@ -490,8 +559,16 @@ gen if cfg.enable_pipe {
 
 ## 12. Verilog-2001 生成映射速查
 
+- **模块布局**：
+  1. 确定性文件头（`// Generated by SimHDL v0.1 from ...`）
+  2. `module Name #(parameter ...) (ports...);`（端口列对齐，同线行尾注释保持同行）
+  3. 枚举 `localparam`
+  4. **全部内部 `wire` / `reg` 声明统一置顶**（含 `area` 内部信号，按列对齐，位于任何逻辑之前）
+  5. 按需生成的纯组合辅助函数（`bits_*` / `round_*` / `sat_*`）
+  6. 按逻辑功能 `area` 划分的 `assign`、`always @(*)`、`always @(posedge ...)` 与子模块例化
+  7. `endmodule`
 - **命名规则**：
-  - 模块/端口/顶层信号保持原名；仅同一构建中以多组不同参数例化同一模块时添加后缀（如 `AccCounter_WIDTH_16_MAX_VAL_255`）。
+  - 模块/端口/顶层信号保持原名；支持 Verilog `parameter` 的参数化模块保留原模块名（仅单个 `.v` 文件），仅在无法参数化且同一构建存在多组特化时才附加后缀。
   - Bundle：`tx.valid` → `tx_valid`；嵌套 `axi.aw.addr` → `axi_aw_addr`。
   - 具名 `area foo` 内局部信号 `tmp` → `foo_tmp`。
   - 枚举 `FsmState::WaitAck` → `localparam [W-1:0] FSM_STATE_WAIT_ACK = ...;`。
@@ -501,7 +578,7 @@ gen if cfg.enable_pipe {
   - `Reset(async, high)` → `always @(posedge clk or posedge rst)` + `if (rst)`
   - `Reset(sync, low)` → `always @(posedge clk)` + `if (!rst_n)`
   - `Reset(sync, high)` → `always @(posedge clk)` + `if (rst)`
-  - 无复位 `reg` → `always @(posedge clk)`（无复位分支）
+  - 无复位触发器（`asReg()` 或仅 `next(...)`）→ `always @(posedge clk)`（无复位分支）
 - **文件组织**：默认一模块一文件（`<ModuleName>.v`），加 `--filelist` 生成按依赖排序（子模块在前、顶层在后）的 `filelist.f`，加 `--single-file` 合并为单个 `<TopName>.v`。
 
 ---
@@ -511,33 +588,33 @@ gen if cfg.enable_pipe {
 | 编号 | 级别 | 含义 |
 |---|---|---|
 | `E001` | Error | 词法错误（非法硬件字面量、非法字符、未闭合字符串/块注释） |
-| `E002` | Error | 语法解析错误（缺少分号/括号、重复 `init`/`next` 子句等） |
+| `E002` | Error | 语法解析错误（缺少分号/括号、重复 `init`/`next`/`asReg()` 子句、混用 `= expr` 与寄存器子句等） |
 | `E010` | Error | 导入格式/数据类型错误（非法扩展名、JSON/TOML 缺少 `as`、含不支持的浮点/字符串/null） |
 | `E011` | Error | 顶层符号重名（跨文件或同文件重复定义 `module`/`bundle`/`enum`/`const` 或数据别名） |
 | `E012` | Error | 文件循环 `import` |
 | `E013` | Error | 文件不存在或读取失败 |
 | `E014` | Error | 编译期常量求值错误（未定义常量、算术/移位溢出、数组越界、非编译期表达式） |
 | `E100` | Error | 模块/Bundle 递归循环、超出最大特化深度、未知模块名、嵌套 `area` |
-| `E101` | Error | 类型不匹配（跨类型混用、非 `Bool` 条件、`Bits` 做算术、`Clock`/`Reset` 用作信号等） |
-| `E102` | Error | 位宽/长度不匹配（不等宽运算/赋值、零位宽、常量移位超宽、空拼接） |
+| `E101` | Error | 类型不匹配（跨类型混用、非 `Bool` 条件、`Bits` 做算术、`Clock`/`Reset` 用作信号、访问未知 `area.field` 等） |
+| `E102` | Error | 位宽/长度不匹配（不等宽运算、`+`/`-` 的 `W+1` 位结果直接赋给 `W` 位目标未截位、零位宽、常量移位超宽、空拼接） |
 | `E103` | Error | 字面量或枚举值溢出目标位宽 |
 | `E104` | Error | 无位宽字面量缺少类型上下文（如 `{0, a}`） |
 | `E105` | Error | 切片 `[hi:lo]` 或常量索引 `[idx]` 越界 |
-| `E106` | Error | 显式方法参数非法（如 `.zext` 缩小位宽、`.trunc` 放大位宽、非 1-bit 调用 `.as_bool()`） |
+| `E106` | Error | 显式方法非法或参数越界（如调用已移除的 `.zext`/`.sext`/`.add_ext`/`.sub_ext`，`.trunc`/`.round`/`.sat` 放大位宽，非 1-bit 调用 `.as_bool()`） |
 | `E107` | Error | Bundle `<>` 连接结构、字段类型或 `Reset` 属性不匹配 |
 | `E108` | Error | 枚举定义为空、变体名重复或引用未知枚举项 |
-| `E201` | Error | **多驱冲突（Multi-Driver）**，同时标注两处冲突驱动源 |
-| `E301` | Error | **未驱动信号**（输出端口、内部 `wire`、部分未驱动 `Vec` 或子模块输入端口未连接） |
+| `E201` | Error | **多驱冲突（Multi-Driver）**，同时标注两处冲突驱动源（跨 `area`、子模块输出冲突、`next` 与赋值冲突等） |
+| `E301` | Error | **未驱动信号**（输出端口、内部组合信号、部分未驱动 `Vec` 或子模块输入端口未连接） |
 | `E302` | Error | **潜在 Latch**（组合逻辑 `if` 缺 `else` 且无默认值，或 `match` 未穷尽） |
 | `E401` | Error | **组合环（Combinational Loop）**，支持模块内及跨子模块检测并打印完整环路链 |
 | `E501` | Error | **跨时钟域违例（CDC）**，提示使用 `cdc_sync(...)` |
-| `E601` | Error | 端口方向误用（写 `in` 端口、`master`/`slave` 与 `in`/`out` 混用、子模块输出直连 `reg`） |
-| `E602` | Error | 多时钟域模块中 `reg` 未包裹在 `on <domain>` 内，或引用未知时钟域 |
-| `E603` | Error | 无复位时钟域中声明带 `init(...)` 的寄存器 |
-| `E604` | Error | 单个 `area` 内驱动了分属不同时钟域的寄存器 |
+| `E601` | Error | 端口方向误用（写 `in` 端口、`master`/`slave` 与 `in`/`out` 混用、子模块输出直连触发器） |
+| `E602` | Error | 多时钟域模块中触发器未包裹在 `on <domain>` 内，或引用未知时钟域 |
+| `E603` | Error | 无复位时钟域中声明带 `init(...)` 的触发器 |
+| `E604` | Error | 单个 `area` 内驱动了分属不同时钟域的触发器 |
 | `E605` | Error | 标识符命中 IEEE 1364-2001 Verilog 保留字 |
 | `E606` | Error | 展开后的 Verilog 标识符冲突（如 `tx_valid` 与 `tx.valid` 重名，或与枚举 `localparam` 重名） |
-| `W601` | Warning | 同一 `area` 同时驱动有复位与无复位寄存器（已自动拆分为两个独立 `always` 块） |
+| `W601` | Warning | 同一 `area` 同时驱动有复位与无复位触发器（已自动拆分为两个独立 `always` 块） |
 
 ---
 
@@ -593,16 +670,17 @@ type_expr     ::= "Bool"
                 | IDENT ( "<" ( expr ( "," expr )* ","? )? ">" )? ;
 reset_spec    ::= "async" | "sync" | "high" | "low" ;
 
-module_item   ::= domain_decl | on_domain | const_decl | wire_decl | reg_decl
+module_item   ::= domain_decl | on_domain | const_decl | signal_decl
                 | inst_decl | area_block | for_item | gen_if_item | stmt ;
 
 domain_decl   ::= "domain" IDENT "(" IDENT ( "," IDENT )? ")" ";" ;
 on_domain     ::= "on" IDENT "{" module_item* "}" ;
-wire_decl     ::= "wire" IDENT ":" type_expr ( "=" expr )? ";" ;
-reg_decl      ::= "reg" IDENT ":" type_expr reg_clause* ";" ;
+
+signal_decl   ::= IDENT ":" type_expr ( "=" expr | reg_clause+ )? ";" ;
 reg_clause    ::= "init" "(" expr ")"
                 | "next" "(" expr ")"
-                | "next_when" "(" expr "," expr ")" ;
+                | "next_when" "(" expr "," expr ")"
+                | "asReg" "(" ")" ;
 
 inst_decl     ::= "inst" IDENT "=" IDENT ( "<" ( expr ( "," expr )* ","? )? ">" )?
                   "(" ( port_binding ( "," port_binding )* ","? )? ")" ";" ;
@@ -613,9 +691,11 @@ for_item      ::= "for" IDENT "in" expr ( ".." | "..=" ) expr "{" module_item* "
 gen_if_item   ::= "gen" "if" expr "{" module_item* "}"
                   ( "else" ( gen_if_item | "{" module_item* "}" ) )? ;
 
-stmt          ::= assign_stmt | connect_stmt | if_stmt | match_stmt | for_stmt | gen_if_stmt ;
+stmt          ::= assign_stmt | connect_stmt | action_stmt | if_stmt
+                | match_stmt | for_stmt | gen_if_stmt ;
 assign_stmt   ::= expr "=" expr ";" ;
 connect_stmt  ::= expr "<>" expr ";" ;
+action_stmt   ::= expr ( "." ( "setWhen" | "clearWhen" ) "(" expr ")" )+ ";" ;
 if_stmt       ::= "if" expr "{" stmt* "}" ( "else" ( if_stmt | "{" stmt* "}" ) )? ;
 match_stmt    ::= "match" expr "{" match_arm* "}" ;
 match_arm     ::= ( "_" | expr ) "=>" "{" stmt* "}" ","? ;

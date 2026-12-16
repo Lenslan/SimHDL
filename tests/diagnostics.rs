@@ -39,7 +39,7 @@ fn run_pipeline(name: &str, src: &str) -> PipelineOutput {
 }
 
 // =============================================================================
-// E1xx: Type, width, literal overflow, and slice checks
+// E1xx: Type, width, literal overflow, slice, removed methods, and area access
 // =============================================================================
 
 #[test]
@@ -48,7 +48,7 @@ fn e101_type_mismatch_reports_exact_code_and_line() {
 module Top(
     a: in UInt<8>,
     b: in SInt<8>,
-    y: out UInt<8>,
+    y: out UInt<9>,
 ) {
     y = a + b;
 }
@@ -67,7 +67,7 @@ fn e102_width_mismatch_reports_exact_code_and_line() {
 module Top(
     a: in UInt<8>,
     b: in UInt<16>,
-    y: out UInt<8>,
+    y: out UInt<17>,
 ) {
     y = a + b;
 }
@@ -81,6 +81,48 @@ module Top(
 }
 
 #[test]
+fn e102_add_sub_w_plus_1_requires_explicit_narrowing() {
+    // `+` and `-` return W+1 bits; assigning to a W-bit output without
+    // `.trunc(W)` / `.resize(W)` / `.sat(W)` / `.round(W)` must emit E102.
+    let bad_src = "\
+module Top(
+    a: in UInt<8>,
+    b: in UInt<8>,
+    y: out UInt<8>,
+    z: out UInt<8>,
+) {
+    y = a + b;
+    z = a - b;
+}
+";
+    let bad = run_pipeline("e102_add_w1.shdl", bad_src);
+    assert!(bad.has_errors());
+    assert_eq!(bad.codes(), vec!["E102", "E102"]);
+    let text = bad.rendered();
+    assert!(text.contains("e102_add_w1.shdl:7:"), "got:\n{text}");
+    assert!(text.contains("e102_add_w1.shdl:8:"), "got:\n{text}");
+
+    // Explicitly narrowing via `.trunc` / `.resize` / `.sat` / `.round` passes cleanly.
+    let ok_src = "\
+module Top(
+    a:  in  UInt<8>,
+    b:  in  UInt<8>,
+    y1: out UInt<8>,
+    y2: out UInt<8>,
+    y3: out UInt<8>,
+    y4: out UInt<8>,
+) {
+    y1 = (a + b).trunc(8);
+    y2 = (a + b).resize(8);
+    y3 = (a + b).sat(8);
+    y4 = (a + b).round(8);
+}
+";
+    let ok = run_pipeline("ok_add_narrow.shdl", ok_src);
+    assert!(!ok.has_errors(), "unexpected errors:\n{}", ok.rendered());
+}
+
+#[test]
 fn e103_literal_overflow_reports_exact_code_and_line() {
     let src = "\
 module Top(
@@ -89,7 +131,7 @@ module Top(
     y: out UInt<4>,
 ) {
     domain sys(clk, rst_n);
-    reg cnt: UInt<4> init(16);
+    cnt: UInt<4> init(16);
     y = cnt;
 }
 ";
@@ -119,8 +161,86 @@ module Top(
     assert!(text.contains("e105.shdl:5:"), "got:\n{text}");
 }
 
+#[test]
+fn e106_removed_methods_zext_sext_add_ext_sub_ext_report_error() {
+    let src = "\
+module Top(
+    u:  in  UInt<8>,
+    s:  in  SInt<8>,
+    y1: out UInt<16>,
+    y2: out SInt<16>,
+    y3: out UInt<9>,
+    y4: out UInt<9>,
+) {
+    y1 = u.zext(16);
+    y2 = s.sext(16);
+    y3 = u.add_ext(u);
+    y4 = u.sub_ext(u);
+}
+";
+    let out = run_pipeline("e106_removed.shdl", src);
+    assert!(out.has_errors());
+    assert_eq!(out.codes(), vec!["E106", "E106", "E106", "E106"]);
+    let text = out.rendered();
+    assert!(text.contains("e106_removed.shdl:9:"), "got:\n{text}");
+    assert!(text.contains("e106_removed.shdl:10:"), "got:\n{text}");
+    assert!(text.contains("e106_removed.shdl:11:"), "got:\n{text}");
+    assert!(text.contains("e106_removed.shdl:12:"), "got:\n{text}");
+}
+
+#[test]
+fn area_external_field_access_passes_and_unknown_field_reports_error() {
+    let ok_src = "\
+module Top(
+    clk:   in  Clock,
+    rst_n: in  Reset(async, low),
+    en:    in  Bool,
+    din:   in  UInt<8>,
+    flag:  out Bool,
+    q:     out UInt<8>,
+) {
+    domain sys(clk, rst_n);
+    acc: UInt<8> init(0);
+
+    area acc_ctrl {
+        is_max = (acc == 100);
+        if en {
+            if is_max {
+                acc = 0;
+            } else {
+                acc = (acc + din).trunc(8);
+            }
+        }
+    }
+
+    flag = acc_ctrl.is_max;
+    q    = acc;
+}
+";
+    let ok = run_pipeline("ok_area_access.shdl", ok_src);
+    assert!(!ok.has_errors(), "unexpected errors:\n{}", ok.rendered());
+
+    let bad_src = "\
+module Top(
+    a: in  UInt<8>,
+    y: out Bool,
+) {
+    area acc_ctrl {
+        is_max = (a == 100);
+    }
+    y = acc_ctrl.nope;
+}
+";
+    let bad = run_pipeline("bad_area_access.shdl", bad_src);
+    assert!(bad.has_errors());
+    assert_eq!(bad.codes(), vec!["E101"]);
+    let text = bad.rendered();
+    assert!(text.contains("area `acc_ctrl` has no signal `nope`"), "got:\n{text}");
+    assert!(text.contains("bad_area_access.shdl:8:"), "got:\n{text}");
+}
+
 // =============================================================================
-// E201: Multi-driver checks (dual spans + single-block override allowance)
+// E201: Multi-driver checks (dual spans + 2B top-level sequential override)
 // =============================================================================
 
 #[test]
@@ -171,7 +291,7 @@ module Top(
     z: out UInt<8>,
 ) {
     domain sys(clk, rst_n);
-    reg r: UInt<8> next(din) init(0);
+    r: UInt<8> next(din) init(0);
     area dup_reg {
         r = din;
     }
@@ -194,6 +314,83 @@ module Top(
 }
 
 #[test]
+fn consecutive_top_level_ifs_pass_without_e201_while_cross_area_and_sub_collision_fail() {
+    // Item 13 (2B): consecutive top-level `if` statements driving the same signal
+    // merge cleanly into a single always block (bottom overrides top), zero E201.
+    let ok_src = "\
+bundle Handshake<W: usize = 8> {
+    valid: out Bool,
+    ready: in  Bool,
+    data:  out UInt<W>,
+}
+
+module Top(
+    clk:   in     Clock,
+    rst_n: in     Reset(async, low),
+    en:    in     Bool,
+    tx:    master Handshake<8>,
+) {
+    domain sys(clk, rst_n);
+    valid_q: Bool init(false);
+
+    if en {
+        valid_q = true;
+    }
+    if tx.ready {
+        valid_q = false;
+    }
+
+    tx.valid = valid_q;
+    tx.data  = 0;
+}
+";
+    let ok = run_pipeline("ok_top_ifs.shdl", ok_src);
+    assert!(!ok.has_errors(), "unexpected errors:\n{}", ok.rendered());
+
+    // Cross-area and two-submodule output collisions MUST still emit E201.
+    let bad_src = "\
+module Buf(
+    din:  in  Bool,
+    dout: out Bool,
+) {
+    dout = din;
+}
+
+module Top(
+    clk:   in  Clock,
+    rst_n: in  Reset(async, low),
+    en:    in  Bool,
+    clr:   in  Bool,
+    a:     in  Bool,
+    b:     in  Bool,
+    q:     out Bool,
+    y:     out Bool,
+) {
+    domain sys(clk, rst_n);
+    valid_q: Bool init(false);
+
+    area set_blk {
+        if en {
+            valid_q = true;
+        }
+    }
+    area clr_blk {
+        if clr {
+            valid_q = false;
+        }
+    }
+
+    inst u1 = Buf(din = a, dout = y);
+    inst u2 = Buf(din = b, dout = y);
+    q = valid_q;
+}
+";
+    let bad = run_pipeline("e201_still_caught.shdl", bad_src);
+    assert!(bad.has_errors());
+    assert_eq!(bad.codes(), vec!["E201", "E201"]);
+}
+
+#[test]
 fn single_block_default_and_override_is_allowed_without_e201() {
     let src = "\
 module Top(
@@ -205,8 +402,8 @@ module Top(
     q: out UInt<8>,
 ) {
     domain sys(clk, rst_n);
-    reg acc: UInt<8> init(0);
-    wire arr: Vec<UInt<8>, 2>;
+    acc: UInt<8> init(0);
+    arr: Vec<UInt<8>, 2>;
     arr[0] = din;
     arr[1] = acc;
 
@@ -246,7 +443,7 @@ module Sub(
 module Top(
     y: out UInt<8>,
 ) {
-    wire floating: UInt<8>;
+    floating: UInt<8>;
     inst u_sub = Sub();
 }
 ";
@@ -368,9 +565,9 @@ fn e401_intra_module_comb_loop_reports_full_cycle_path() {
 module Top(
     y: out UInt<8>,
 ) {
-    wire a: UInt<8>;
-    wire b: UInt<8>;
-    wire c: UInt<8>;
+    a: UInt<8>;
+    b: UInt<8>;
+    c: UInt<8>;
     a = c;
     b = a;
     c = b;
@@ -402,8 +599,8 @@ module PassComb(
 module Top(
     y: out UInt<8>,
 ) {
-    wire x: UInt<8>;
-    wire w: UInt<8>;
+    x: UInt<8>;
+    w: UInt<8>;
     inst u_pass = PassComb(
         din = w,
         dout = x,
@@ -432,7 +629,7 @@ module PassReg(
     dout: out UInt<8>,
 ) {
     domain sys(clk, rst_n);
-    reg q: UInt<8> next(din) init(0);
+    q: UInt<8> next(din) init(0);
     dout = q;
 }
 
@@ -441,15 +638,15 @@ module Top(
     rst_n: in Reset(async, low),
     y: out UInt<8>,
 ) {
-    wire x: UInt<8>;
-    wire w: UInt<8>;
+    x: UInt<8>;
+    w: UInt<8>;
     inst u_reg = PassReg(
         clk = clk,
         rst_n = rst_n,
         din = w,
         dout = x,
     );
-    w = x + 1;
+    w = (x + 1).trunc(8);
     y = x;
 }
 ";
@@ -476,13 +673,13 @@ module Top(
     domain dom_b(clk_b, rst_b);
 
     on dom_a {
-        reg src_q: Bool next(din) init(false);
+        src_q: Bool next(din) init(false);
     }
 
-    wire src_comb: Bool = !src_q;
+    src_comb = !src_q;
 
     on dom_b {
-        reg dst_q: Bool next(src_comb) init(false);
+        dst_q: Bool next(src_comb) init(false);
     }
 
     dout = dst_q;
@@ -511,12 +708,12 @@ module Top(
     domain dom_b(clk_b, rst_b);
 
     on dom_a {
-        reg src_q: Bool next(din) init(false);
+        src_q: Bool next(din) init(false);
     }
 
     on dom_b {
-        reg sync_d1: Bool next(cdc_sync(src_q)) init(false);
-        reg sync_d2: Bool next(sync_d1) init(false);
+        sync_d1: Bool next(cdc_sync(src_q)) init(false);
+        sync_d2: Bool next(sync_d1) init(false);
     }
 
     dout = sync_d2;
@@ -560,7 +757,7 @@ module Top(
 ) {
     domain dom_a(clk_a);
     domain dom_b(clk_b);
-    reg orphan: Bool next(din);
+    orphan: Bool next(din);
     dout = din;
 }
 ";
@@ -581,7 +778,7 @@ module Top(
     dout: out Bool,
 ) {
     domain free_run(clk);
-    reg r: Bool next(din) init(false);
+    r: Bool next(din) init(false);
     dout = r;
 }
 ";
@@ -607,7 +804,7 @@ module always(
     input: in Bool,
     y: out Bool,
 ) {
-    wire output: Bool = input;
+    output: Bool = input;
     inst case = Sub(
         din = output,
         dout = y,
@@ -636,7 +833,7 @@ bundle Handshake<W: usize = 8> {
 module Top(
     tx: master Handshake<8>,
 ) {
-    wire tx_valid: Bool = tx.ready;
+    tx_valid: Bool = tx.ready;
     tx.valid = tx.ready;
     tx.data = 0;
 }
@@ -687,7 +884,7 @@ fn e401_control_dependent_comb_loop_is_detected() {
 module Top(
     y: out Bool,
 ) {
-    wire a: Bool;
+    a: Bool;
     area self_loop {
         if a {
             a = false;
@@ -720,11 +917,11 @@ module Top(
     domain dom_b(clk_b, rst_b);
 
     on dom_a {
-        reg en_a: Bool next(din) init(false);
+        en_a: Bool next(din) init(false);
     }
 
     on dom_b {
-        reg dst_q: Bool init(false);
+        dst_q: Bool init(false);
         area capture {
             if en_a {
                 dst_q = true;
@@ -750,9 +947,9 @@ module Top(
     din: in Bool,
     dout: out Bool,
 ) {
-    wire foo_bar: Bool = din;
+    foo_bar: Bool = din;
     area foo {
-        wire bar: Bool = din;
+        bar: Bool = din;
         dout = bar;
     }
 }
@@ -779,10 +976,10 @@ module Top(
     din: in UInt<8>,
     dout: out UInt<8>,
 ) {
-    wire stage: Vec<UInt<8>, 4>;
+    stage: Vec<UInt<8>, 4>;
     stage[0] = din;
     for i in 1..4 {
-        stage[i] = stage[i - 1] + 1;
+        stage[i] = (stage[i - 1] + 1).trunc(8);
     }
     dout = stage[3];
 }
@@ -797,7 +994,7 @@ fn e401_vec_element_level_cycle_is_detected() {
 module Top(
     dout: out UInt<8>,
 ) {
-    wire stage: Vec<UInt<8>, 2>;
+    stage: Vec<UInt<8>, 2>;
     stage[0] = stage[1];
     stage[1] = stage[0];
     dout = stage[0];
@@ -837,17 +1034,17 @@ module Top(
     domain dom_b(clk_b, rst_b);
 
     on dom_a {
-        reg src_q: Bool next(din) init(false);
+        src_q: Bool next(din) init(false);
     }
 
-    wire mid: Bool;
+    mid: Bool;
     inst u_buf = CombBuf(
         din = src_q,
         dout = mid,
     );
 
     on dom_b {
-        reg dst_q: Bool next(mid) init(false);
+        dst_q: Bool next(mid) init(false);
     }
 
     dout = dst_q;
@@ -875,7 +1072,7 @@ module Top(
     st: in State,
     dout: out Bool,
 ) {
-    wire STATE_IDLE: Bool = (st == State::Idle);
+    STATE_IDLE: Bool = (st == State::Idle);
     dout = STATE_IDLE;
 }
 ";
@@ -898,7 +1095,7 @@ module Top(
     din: in UInt<8>,
     dout: out UInt<8>,
 ) {
-    wire arr: Vec<UInt<8>, 2>;
+    arr: Vec<UInt<8>, 2>;
     arr[0] = din;
     dout = arr[0];
 }

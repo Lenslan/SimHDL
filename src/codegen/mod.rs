@@ -120,20 +120,25 @@ module Parent(
         let dir = tempfile::tempdir().expect("tempdir");
 
         let paths = write_output(&design, dir.path(), false, true).expect("write_output");
-        assert_eq!(paths.len(), 4);
+        assert_eq!(paths.len(), 3);
 
         let fl = fs::read_to_string(dir.path().join("filelist.f")).expect("read filelist");
         let lines: Vec<&str> = fl.lines().collect();
-        assert_eq!(lines, vec!["Child_W_8.v", "Child_W_16.v", "Parent.v"]);
+        assert_eq!(lines, vec!["Child.v", "Parent.v"]);
 
         for fname in &lines {
             let text = fs::read_to_string(dir.path().join(fname)).expect("read module .v");
             assert!(text.contains("endmodule\n"));
         }
 
+        let child_v = fs::read_to_string(dir.path().join("Child.v")).expect("read Child.v");
+        assert!(child_v.contains("module Child #(\n    parameter W = 8\n) ("));
+        assert!(child_v.contains("input  wire [W-1:0] d,"));
+        assert!(child_v.contains("output wire [W-1:0] q"));
+
         let parent_v = fs::read_to_string(dir.path().join("Parent.v")).expect("read Parent.v");
-        assert!(parent_v.contains("Child_W_8 u8 ("));
-        assert!(parent_v.contains("Child_W_16 u16 ("));
+        assert!(parent_v.contains("    Child #(\n        .W (8)\n    ) u8 ("));
+        assert!(parent_v.contains("    Child #(\n        .W (16)\n    ) u16 ("));
     }
 
     #[test]
@@ -150,10 +155,9 @@ module Parent(
         assert_eq!(fl, "Parent.v\n");
 
         let combined = fs::read_to_string(&paths[0]).expect("read combined Parent.v");
-        let pos_w8 = combined.find("module Child_W_8 (").expect("Child_W_8");
-        let pos_w16 = combined.find("module Child_W_16 (").expect("Child_W_16");
+        let pos_child = combined.find("module Child #(").expect("Child");
         let pos_parent = combined.find("module Parent (").expect("Parent");
-        assert!(pos_w8 < pos_w16 && pos_w16 < pos_parent);
-        assert_eq!(combined.matches("endmodule\n").count(), 3);
+        assert!(pos_child < pos_parent);
+        assert_eq!(combined.matches("endmodule\n").count(), 2);
     }
 }

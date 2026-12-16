@@ -4,15 +4,18 @@ pub mod types;
 
 use std::collections::{HashMap, HashSet};
 
-use crate::ast::{EnumDecl, ParamDecl, TopItem};
+use crate::ast::{
+    BinaryOp, EnumDecl, Expr, ExprKind, ModuleDecl, ModuleItem, ParamDecl, Pattern, PortBinding,
+    RegNext, Stmt, TopItem, TypeExpr, UnaryOp,
+};
 use crate::diag::{Diagnostic, DiagnosticBag};
 use crate::elaborate::eval::{eval_const_expr, ConstEnv, ConstVal};
 use crate::elaborate::lower::{lower_module, ResolvedPort};
-use crate::ir::{DesignIr, EnumIr, ModuleIr};
+use crate::ir::{DesignIr, EnumIr, ModuleIr, ParamIr};
 use crate::loader::LoadedProgram;
 use crate::span::{FileId, SourceMap, Span};
 
-const MAX_SPECIALIZATION_DEPTH: usize = 128;
+const MAX_SPECIALIZATION_DEPTH: usize = 64;
 
 /// Shared context across module specializations during elaboration.
 pub(crate) struct Elaborator<'a> {
@@ -36,6 +39,8 @@ pub(crate) struct CachedModule {
 struct SpecializedModule {
     raw_name: String,
     temp_name: String,
+    param_vals: Vec<i128>,
+    is_parameterizable: bool,
     ir: ModuleIr,
 }
 
@@ -119,19 +124,31 @@ impl<'a> Elaborator<'a> {
         self.next_spec_id += 1;
         let temp_name = format!("__spec_{spec_id}_{raw_name}");
 
+        let candidate_param_generic = is_verilog_parameterizable(mod_decl, program);
+
         self.active_stack.push(key.clone());
-        let (ir, resolved_ports) =
-            lower_module(self, mod_fid, mod_decl, &temp_name, param_summary, mod_env);
+        let (ir, resolved_ports, still_param_generic) = lower_module(
+            self,
+            mod_fid,
+            mod_decl,
+            &temp_name,
+            param_summary,
+            mod_env,
+            candidate_param_generic,
+        );
         self.active_stack.pop();
 
         let cached = CachedModule {
             temp_name: temp_name.clone(),
             ports: resolved_ports,
         };
+        let param_vals = key.1.clone();
         self.cache.insert(key, cached.clone());
         self.specialized.push(SpecializedModule {
             raw_name: raw_name.to_string(),
             temp_name,
+            param_vals,
+            is_parameterizable: candidate_param_generic && still_param_generic,
             ir,
         });
 
@@ -225,44 +242,573 @@ impl<'a> Elaborator<'a> {
         }
     }
 
-    fn finish(self, top_temp_name: &str) -> DesignIr {
+    fn finish(mut self, top_temp_name: &str) -> DesignIr {
         let mut counts: HashMap<String, usize> = HashMap::new();
+        let mut all_param_generic: HashMap<String, bool> = HashMap::new();
         for spec in &self.specialized {
             *counts.entry(spec.raw_name.clone()).or_insert(0) += 1;
+            let entry = all_param_generic.entry(spec.raw_name.clone()).or_insert(true);
+            *entry &= spec.is_parameterizable;
         }
 
-        let mut rename_map: HashMap<String, String> = HashMap::with_capacity(self.specialized.len());
-        for spec in &self.specialized {
-            let final_name = if counts[&spec.raw_name] <= 1 {
-                spec.raw_name.clone()
-            } else {
-                format_specialized_name(&spec.raw_name, &spec.ir.param_summary)
-            };
-            rename_map.insert(spec.temp_name.clone(), final_name);
-        }
-
-        let modules = self
-            .specialized
-            .into_iter()
-            .map(|mut spec| {
-                if let Some(final_name) = rename_map.get(&spec.temp_name) {
-                    spec.ir.name = final_name.clone();
-                }
-                for inst in &mut spec.ir.instances {
-                    if let Some(final_mod) = rename_map.get(&inst.module_name) {
-                        inst.module_name = final_mod.clone();
-                    }
-                }
-                spec.ir
-            })
+        // For Verilog-parameterizable modules whose defaults exist but weren't instantiated directly,
+        // try lowering a canonical default specialization so the emitted Verilog has default widths/values.
+        let param_generic_names: Vec<String> = all_param_generic
+            .iter()
+            .filter(|&(_, &ok)| ok)
+            .map(|(name, _)| name.clone())
             .collect();
 
-        let top = rename_map
+        let mut canonical_defaults: HashMap<String, Vec<ParamIr>> = HashMap::new();
+        let mut canonical_irs: HashMap<String, ModuleIr> = HashMap::new();
+
+        for raw_name in &param_generic_names {
+            let program = self.program;
+            let Some((mod_fid, mod_decl)) = program.modules.get(raw_name.as_str()) else {
+                continue;
+            };
+            let mod_fid = *mod_fid;
+            let first_vals = self
+                .specialized
+                .iter()
+                .find(|s| s.raw_name == *raw_name)
+                .map(|s| s.param_vals.clone())
+                .unwrap_or_default();
+
+            let (param_irs, all_had_defaults) = self.eval_module_param_defaults(
+                mod_fid,
+                &mod_decl.params,
+                &first_vals,
+            );
+            let default_vals: Vec<i128> = param_irs.iter().map(|p| p.default_val).collect();
+            canonical_defaults.insert(raw_name.clone(), param_irs);
+
+            if let Some(existing) = self
+                .specialized
+                .iter()
+                .find(|s| s.raw_name == *raw_name && s.param_vals == default_vals)
+            {
+                canonical_irs.insert(raw_name.clone(), existing.ir.clone());
+            } else if all_had_defaults {
+                if let Some(canon_ir) =
+                    self.try_lower_canonical_default(raw_name, mod_fid, mod_decl, &default_vals)
+                {
+                    canonical_irs.insert(raw_name.clone(), canon_ir);
+                }
+            }
+        }
+
+        // Map each temp_name -> (final_module_name, Option<param_args_for_inst>)
+        type RewriteTarget = (String, Option<Vec<(String, i128)>>);
+        let mut rewrite_map: HashMap<String, RewriteTarget> =
+            HashMap::with_capacity(self.specialized.len());
+        for spec in &self.specialized {
+            if all_param_generic.get(&spec.raw_name).copied().unwrap_or(false) {
+                rewrite_map.insert(
+                    spec.temp_name.clone(),
+                    (spec.raw_name.clone(), Some(spec.ir.param_summary.clone())),
+                );
+            } else {
+                let final_name = if counts[&spec.raw_name] <= 1 {
+                    spec.raw_name.clone()
+                } else {
+                    format_specialized_name(&spec.raw_name, &spec.ir.param_summary)
+                };
+                rewrite_map.insert(spec.temp_name.clone(), (final_name, None));
+            }
+        }
+
+        let mut emitted_generic: HashSet<String> = HashSet::new();
+        let mut modules: Vec<ModuleIr> = Vec::with_capacity(self.specialized.len());
+        for spec in self.specialized {
+            let is_generic = all_param_generic.get(&spec.raw_name).copied().unwrap_or(false);
+            let mut ir = if is_generic {
+                if !emitted_generic.insert(spec.raw_name.clone()) {
+                    continue;
+                }
+                let mut ir = canonical_irs
+                    .remove(&spec.raw_name)
+                    .unwrap_or(spec.ir);
+                if let Some(params) = canonical_defaults.remove(&spec.raw_name) {
+                    ir.param_summary = params
+                        .iter()
+                        .map(|p| (p.name.clone(), p.default_val))
+                        .collect();
+                    ir.params = params;
+                }
+                ir.name = spec.raw_name;
+                ir
+            } else {
+                let mut ir = spec.ir;
+                if let Some((final_name, _)) = rewrite_map.get(&spec.temp_name) {
+                    ir.name = final_name.clone();
+                }
+                ir.params.clear();
+                ir
+            };
+
+            for inst in &mut ir.instances {
+                if let Some((final_mod, param_args)) = rewrite_map.get(&inst.module_name) {
+                    inst.module_name = final_mod.clone();
+                    inst.param_args = param_args.clone().unwrap_or_default();
+                }
+            }
+            modules.push(ir);
+        }
+
+        let top = rewrite_map
             .get(top_temp_name)
-            .cloned()
+            .map(|(name, _)| name.clone())
             .unwrap_or_else(|| top_temp_name.to_string());
 
         DesignIr { top, modules }
+    }
+
+    fn eval_module_param_defaults(
+        &self,
+        def_fid: FileId,
+        params: &[ParamDecl],
+        fallback_vals: &[i128],
+    ) -> (Vec<ParamIr>, bool) {
+        let mut env = self
+            .file_envs
+            .get(&def_fid)
+            .cloned()
+            .unwrap_or_else(ConstEnv::new);
+        env.push_scope();
+        let mut scratch_diags = DiagnosticBag::new();
+        let mut out = Vec::with_capacity(params.len());
+        let mut all_had_defaults = true;
+        for (i, p) in params.iter().enumerate() {
+            let val = if let Some(def_expr) = &p.default {
+                match eval_const_expr(def_expr, &env, &mut scratch_diags) {
+                    Some(ConstVal::Int(v)) => v,
+                    _ => {
+                        all_had_defaults = false;
+                        fallback_vals.get(i).copied().unwrap_or(0)
+                    }
+                }
+            } else {
+                all_had_defaults = false;
+                fallback_vals.get(i).copied().unwrap_or(0)
+            };
+            env.define(p.name.clone(), ConstVal::Int(val));
+            out.push(ParamIr {
+                name: p.name.clone(),
+                default_val: val,
+                span: p.span,
+            });
+        }
+        (out, all_had_defaults)
+    }
+
+    fn try_lower_canonical_default(
+        &mut self,
+        raw_name: &str,
+        mod_fid: FileId,
+        mod_decl: &ModuleDecl,
+        default_vals: &[i128],
+    ) -> Option<ModuleIr> {
+        let mut mod_env = self
+            .file_envs
+            .get(&mod_fid)
+            .cloned()
+            .unwrap_or_else(ConstEnv::new);
+        mod_env.push_scope();
+        let mut param_summary = Vec::with_capacity(mod_decl.params.len());
+        for (p, &v) in mod_decl.params.iter().zip(default_vals.iter()) {
+            mod_env.define(p.name.clone(), ConstVal::Int(v));
+            param_summary.push((p.name.clone(), v));
+        }
+
+        let spec_before = self.specialized.len();
+        let mut scratch_diags = DiagnosticBag::new();
+        std::mem::swap(self.diags, &mut scratch_diags);
+        let (ir, _, still_generic) = lower_module(
+            self,
+            mod_fid,
+            mod_decl,
+            raw_name,
+            param_summary,
+            mod_env,
+            true,
+        );
+        std::mem::swap(self.diags, &mut scratch_diags);
+        // Never leak errors or extra specializations from speculative canonical default lowering.
+        if scratch_diags.has_errors() || !still_generic || self.specialized.len() > spec_before {
+            self.specialized.truncate(spec_before);
+            return None;
+        }
+        Some(ir)
+    }
+}
+
+// =============================================================================
+// Verilog-2001 Parameter-Generic Module Eligibility Scan (Item 5)
+// =============================================================================
+
+pub(crate) fn expr_uses_any(expr: &Expr, names: &HashSet<String>) -> bool {
+    match &expr.kind {
+        ExprKind::Int(_) | ExprKind::SizedInt(_) | ExprKind::Bool(_) | ExprKind::EnumVariant { .. } => {
+            false
+        }
+        ExprKind::Ident(n) => names.contains(n),
+        ExprKind::Call { args, .. } => args.iter().any(|a| expr_uses_any(a, names)),
+        ExprKind::Field { base, .. } => expr_uses_any(base, names),
+        ExprKind::Index { base, idx } => expr_uses_any(base, names) || expr_uses_any(idx, names),
+        ExprKind::Slice { base, hi, lo } => {
+            expr_uses_any(base, names) || expr_uses_any(hi, names) || expr_uses_any(lo, names)
+        }
+        ExprKind::MethodCall { base, args, .. } => {
+            expr_uses_any(base, names) || args.iter().any(|a| expr_uses_any(a, names))
+        }
+        ExprKind::Concat(items) => items.iter().any(|e| expr_uses_any(e, names)),
+        ExprKind::Repeat { count, expr } => {
+            expr_uses_any(count, names) || expr_uses_any(expr, names)
+        }
+        ExprKind::Unary { expr, .. } => expr_uses_any(expr, names),
+        ExprKind::Binary { lhs, rhs, .. } => {
+            expr_uses_any(lhs, names) || expr_uses_any(rhs, names)
+        }
+        ExprKind::Ternary {
+            cond,
+            then_expr,
+            else_expr,
+        } => {
+            expr_uses_any(cond, names)
+                || expr_uses_any(then_expr, names)
+                || expr_uses_any(else_expr, names)
+        }
+    }
+}
+
+pub(crate) fn is_verilog_param_arith_expr(expr: &Expr) -> bool {
+    match &expr.kind {
+        ExprKind::Int(_) | ExprKind::Ident(_) => true,
+        ExprKind::Unary {
+            op: UnaryOp::Neg,
+            expr: inner,
+        } => is_verilog_param_arith_expr(inner),
+        ExprKind::Binary {
+            op: BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul,
+            lhs,
+            rhs,
+        } => is_verilog_param_arith_expr(lhs) && is_verilog_param_arith_expr(rhs),
+        _ => false,
+    }
+}
+
+/// Checks whether a parameterized module can be emitted as a single Verilog-2001
+/// `#(parameter ...)` module rather than concrete specializations.
+fn is_verilog_parameterizable(decl: &ModuleDecl, program: &LoadedProgram) -> bool {
+    if decl.params.is_empty() {
+        return false;
+    }
+    let mut tracked: HashSet<String> = decl.params.iter().map(|p| p.name.clone()).collect();
+
+    for p in &decl.ports {
+        if !type_expr_is_parameterizable(&p.ty, &tracked, program, &mut Vec::new()) {
+            return false;
+        }
+    }
+
+    items_are_parameterizable(&decl.items, &mut tracked, program)
+}
+
+fn type_expr_is_parameterizable(
+    ty: &TypeExpr,
+    tracked: &HashSet<String>,
+    program: &LoadedProgram,
+    bundle_stack: &mut Vec<String>,
+) -> bool {
+    match ty {
+        TypeExpr::Bool | TypeExpr::Clock | TypeExpr::Reset { .. } => true,
+        TypeExpr::Bits(w) | TypeExpr::UInt(w) | TypeExpr::SInt(w) => {
+            !expr_uses_any(w, tracked) || is_verilog_param_arith_expr(w)
+        }
+        TypeExpr::Vec(elem, len) => {
+            !expr_uses_any(len, tracked)
+                && type_expr_is_parameterizable(elem, tracked, program, bundle_stack)
+        }
+        TypeExpr::Named { name, args } => {
+            let mut any_arg_tracked = false;
+            for a in args {
+                if expr_uses_any(a, tracked) {
+                    if !is_verilog_param_arith_expr(a) {
+                        return false;
+                    }
+                    any_arg_tracked = true;
+                }
+            }
+            if !any_arg_tracked {
+                return true;
+            }
+            if let Some((_, bundle_decl)) = program.bundles.get(name) {
+                if bundle_stack.contains(name) {
+                    return false;
+                }
+                let mut b_tracked = HashSet::new();
+                for (idx, bp) in bundle_decl.params.iter().enumerate() {
+                    if let Some(arg) = args.get(idx) {
+                        if expr_uses_any(arg, tracked) {
+                            b_tracked.insert(bp.name.clone());
+                        }
+                    } else if let Some(def) = &bp.default {
+                        if expr_uses_any(def, &b_tracked) {
+                            if !is_verilog_param_arith_expr(def) {
+                                return false;
+                            }
+                            b_tracked.insert(bp.name.clone());
+                        }
+                    }
+                }
+                bundle_stack.push(name.clone());
+                let ok = bundle_decl
+                    .fields
+                    .iter()
+                    .all(|f| type_expr_is_parameterizable(&f.ty, &b_tracked, program, bundle_stack));
+                bundle_stack.pop();
+                ok
+            } else {
+                true
+            }
+        }
+    }
+}
+
+fn items_are_parameterizable(
+    items: &[ModuleItem],
+    tracked: &mut HashSet<String>,
+    program: &LoadedProgram,
+) -> bool {
+    for item in items {
+        match item {
+            ModuleItem::Domain { .. } => {}
+            ModuleItem::OnDomain { items: inner, .. } => {
+                if !items_are_parameterizable(inner, tracked, program) {
+                    return false;
+                }
+            }
+            ModuleItem::Area { items: inner, .. } => {
+                let mut local_tracked = tracked.clone();
+                if !items_are_parameterizable(inner, &mut local_tracked, program) {
+                    return false;
+                }
+            }
+            ModuleItem::Const(c) => {
+                if expr_uses_any(&c.value, tracked) {
+                    if !is_verilog_param_arith_expr(&c.value) {
+                        return false;
+                    }
+                    tracked.insert(c.name.clone());
+                }
+            }
+            ModuleItem::Signal {
+                ty,
+                init_expr,
+                next,
+                init,
+                ..
+            } => {
+                if !type_expr_is_parameterizable(ty, tracked, program, &mut Vec::new()) {
+                    return false;
+                }
+                if let Some(e) = init_expr {
+                    if !expr_is_parameterizable(e, tracked) {
+                        return false;
+                    }
+                }
+                if let Some(e) = init {
+                    if !expr_is_parameterizable(e, tracked) {
+                        return false;
+                    }
+                }
+                if let Some(n) = next {
+                    match n {
+                        RegNext::Next(e) => {
+                            if !expr_is_parameterizable(e, tracked) {
+                                return false;
+                            }
+                        }
+                        RegNext::NextWhen { cond, val } => {
+                            if !expr_is_parameterizable(cond, tracked)
+                                || !expr_is_parameterizable(val, tracked)
+                            {
+                                return false;
+                            }
+                        }
+                    }
+                }
+            }
+            ModuleItem::Inst {
+                type_args,
+                bindings,
+                ..
+            } => {
+                if type_args.iter().any(|a| expr_uses_any(a, tracked)) {
+                    return false;
+                }
+                for b in bindings {
+                    match b {
+                        PortBinding::Assign { expr, .. } => {
+                            if !expr_is_parameterizable(expr, tracked) {
+                                return false;
+                            }
+                        }
+                        PortBinding::Connect { target, .. } => {
+                            if !expr_is_parameterizable(target, tracked) {
+                                return false;
+                            }
+                        }
+                    }
+                }
+            }
+            ModuleItem::For {
+                start, end, body, ..
+            } => {
+                if expr_uses_any(start, tracked) || expr_uses_any(end, tracked) {
+                    return false;
+                }
+                let mut local_tracked = tracked.clone();
+                if !items_are_parameterizable(body, &mut local_tracked, program) {
+                    return false;
+                }
+            }
+            ModuleItem::GenIf {
+                cond,
+                then_items,
+                else_items,
+                ..
+            } => {
+                if expr_uses_any(cond, tracked) {
+                    return false;
+                }
+                let mut t_tracked = tracked.clone();
+                let mut e_tracked = tracked.clone();
+                if !items_are_parameterizable(then_items, &mut t_tracked, program)
+                    || !items_are_parameterizable(else_items, &mut e_tracked, program)
+                {
+                    return false;
+                }
+            }
+            ModuleItem::Stmt(stmt) => {
+                if !stmt_is_parameterizable(stmt, tracked) {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+fn stmt_is_parameterizable(stmt: &Stmt, tracked: &HashSet<String>) -> bool {
+    match stmt {
+        Stmt::Assign { lhs, rhs, .. } | Stmt::Connect { lhs, rhs, .. } => {
+            expr_is_parameterizable(lhs, tracked) && expr_is_parameterizable(rhs, tracked)
+        }
+        Stmt::MethodAction { expr, .. } => expr_is_parameterizable(expr, tracked),
+        Stmt::If {
+            cond,
+            then_body,
+            else_body,
+            ..
+        } => {
+            expr_is_parameterizable(cond, tracked)
+                && then_body.iter().all(|s| stmt_is_parameterizable(s, tracked))
+                && else_body.iter().all(|s| stmt_is_parameterizable(s, tracked))
+        }
+        Stmt::Match {
+            scrutinee, arms, ..
+        } => {
+            expr_is_parameterizable(scrutinee, tracked)
+                && arms.iter().all(|arm| {
+                    let pat_ok = match &arm.pattern {
+                        Pattern::Wildcard => true,
+                        Pattern::Expr(e) => expr_is_parameterizable(e, tracked),
+                    };
+                    pat_ok && arm.body.iter().all(|s| stmt_is_parameterizable(s, tracked))
+                })
+        }
+        Stmt::For {
+            start, end, body, ..
+        } => {
+            !expr_uses_any(start, tracked)
+                && !expr_uses_any(end, tracked)
+                && body.iter().all(|s| stmt_is_parameterizable(s, tracked))
+        }
+        Stmt::GenIf {
+            cond,
+            then_body,
+            else_body,
+            ..
+        } => {
+            !expr_uses_any(cond, tracked)
+                && then_body.iter().all(|s| stmt_is_parameterizable(s, tracked))
+                && else_body.iter().all(|s| stmt_is_parameterizable(s, tracked))
+        }
+    }
+}
+
+fn expr_is_parameterizable(expr: &Expr, tracked: &HashSet<String>) -> bool {
+    match &expr.kind {
+        ExprKind::Int(_) | ExprKind::SizedInt(_) | ExprKind::Bool(_) | ExprKind::Ident(_) | ExprKind::EnumVariant { .. } => {
+            true
+        }
+        ExprKind::Call { func, args } => {
+            if func == "cdc_sync" {
+                args.iter().all(|a| expr_is_parameterizable(a, tracked))
+            } else {
+                !args.iter().any(|a| expr_uses_any(a, tracked))
+            }
+        }
+        ExprKind::Field { base, .. } => expr_is_parameterizable(base, tracked),
+        ExprKind::Index { base, idx } => {
+            expr_is_parameterizable(base, tracked) && !expr_uses_any(idx, tracked)
+        }
+        ExprKind::Slice { base, hi, lo } => {
+            expr_is_parameterizable(base, tracked)
+                && !expr_uses_any(hi, tracked)
+                && !expr_uses_any(lo, tracked)
+        }
+        ExprKind::MethodCall { base, method, args } => {
+            if !expr_is_parameterizable(base, tracked) {
+                return false;
+            }
+            if method == "setWhen" || method == "clearWhen" {
+                return args.iter().all(|a| expr_is_parameterizable(a, tracked));
+            }
+            if args.iter().any(|a| expr_uses_any(a, tracked)) {
+                // Allow `.trunc(WIDTH)` directly on `Add`/`Sub` (dropping only the carry bit).
+                method == "trunc"
+                    && args.len() == 1
+                    && matches!(
+                        base.kind,
+                        ExprKind::Binary {
+                            op: BinaryOp::Add | BinaryOp::Sub,
+                            ..
+                        }
+                    )
+            } else {
+                args.iter().all(|a| expr_is_parameterizable(a, tracked))
+            }
+        }
+        ExprKind::Concat(items) => items.iter().all(|e| expr_is_parameterizable(e, tracked)),
+        ExprKind::Repeat { count, expr } => {
+            !expr_uses_any(count, tracked) && expr_is_parameterizable(expr, tracked)
+        }
+        ExprKind::Unary { expr: inner, .. } => expr_is_parameterizable(inner, tracked),
+        ExprKind::Binary { lhs, rhs, .. } => {
+            expr_is_parameterizable(lhs, tracked) && expr_is_parameterizable(rhs, tracked)
+        }
+        ExprKind::Ternary {
+            cond,
+            then_expr,
+            else_expr,
+        } => {
+            expr_is_parameterizable(cond, tracked)
+                && expr_is_parameterizable(then_expr, tracked)
+                && expr_is_parameterizable(else_expr, tracked)
+        }
     }
 }
 

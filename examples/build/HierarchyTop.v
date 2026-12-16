@@ -22,6 +22,12 @@ module HierarchyTop (
     output wire [15:0] tx_wide_data
 );
 
+    wire [15:0] u_acc_wide_din;
+    wire        u_acc_wide_en;
+
+    assign u_acc_wide_din = din_wide;
+    assign u_acc_wide_en = din_wide[0];
+
     // 窄位宽累加通道实例（WIDTH = 8, MAX_VAL = 100）
     AccCounter_WIDTH_8_MAX_VAL_100 u_acc_narrow (
         .clk      (clk),
@@ -37,7 +43,7 @@ module HierarchyTop (
     AccCounter_WIDTH_16_MAX_VAL_255 u_acc_wide (
         .clk      (clk),
         .rst_n    (rst_n),
-        .en       (en_wide),
+        .en       (u_acc_wide_en),
         .din      (din_wide),
         .tx_valid (tx_wide_valid),
         .tx_ready (tx_wide_ready),

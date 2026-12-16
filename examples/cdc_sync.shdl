@@ -1,27 +1,22 @@
-// 双时钟域跨时钟脉冲同步器示例（演示多 domain、on 分区与 cdc_sync 显式同步标记）
+// 双时钟域跨时钟脉冲同步器示例（演示多 domain、on 分区、asReg() 无复位寄存器与 cdc_sync）
 // Dual-clock-domain 2-FF toggle pulse synchronizer
 
 // 跨时钟域脉冲同步器
 module CdcPulseSync(
-    // 源时钟域时钟与复位
-    src_clk:   in  Clock,
-    src_rst_n: in  Reset(async, low),
-    // 源时钟域输入单拍脉冲
-    src_pulse: in  Bool,
-    // 目的时钟域时钟与复位
-    dst_clk:   in  Clock,
-    dst_rst_n: in  Reset(async, low),
-    // 目的时钟域同步后电平与单拍脉冲
-    dst_level: out Bool,
-    dst_pulse: out Bool,
+    src_clk:   in  Clock,             // 源时钟域时钟
+    src_rst_n: in  Reset(async, low), // 源时钟域异步低有效复位
+    src_pulse: in  Bool,              // 源时钟域输入单拍脉冲
+    dst_clk:   in  Clock,             // 目的时钟域时钟
+    dst_rst_n: in  Reset(async, low), // 目的时钟域异步低有效复位
+    dst_level: out Bool,              // 目的时钟域同步后电平
+    dst_pulse: out Bool,              // 目的时钟域恢复单拍脉冲
 ) {
     domain src_dom(src_clk, src_rst_n);
     domain dst_dom(dst_clk, dst_rst_n);
 
     // 源时钟域：将输入脉冲转为翻转电平
     on src_dom {
-        // 源域翻转寄存器
-        reg src_toggle: Bool init(false);
+        src_toggle: Bool init(false); // 源域翻转寄存器
 
         // 源脉冲翻转控制
         area src_capture {
@@ -31,14 +26,18 @@ module CdcPulseSync(
         }
     }
 
-    // 目的时钟域：两级触发器同步 + 边沿检测
+    // 目的时钟域：两级触发器同步 + 无复位边沿检测延迟寄存器
     on dst_dom {
         // 第一级同步触发器（显式 cdc_sync 边界）
-        reg sync_ff1: Bool next(cdc_sync(src_toggle)) init(false);
+        sync_ff1: Bool next(cdc_sync(src_toggle)) init(false);
         // 第二级同步触发器
-        reg sync_ff2: Bool next(sync_ff1) init(false);
-        // 边沿检测延迟一拍
-        reg sync_dly: Bool next(sync_ff2) init(false);
+        sync_ff2: Bool next(sync_ff1) init(false);
+        // 边沿检测延迟一拍（演示 asReg() 无复位寄存器）
+        sync_dly: Bool asReg();
+
+        area dst_edge {
+            sync_dly = sync_ff2;
+        }
     }
 
     // 输出同步电平与上升/下降边沿恢复脉冲

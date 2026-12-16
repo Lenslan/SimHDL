@@ -41,6 +41,7 @@ pub struct SizedInt {
 pub enum TokenKind {
     // Comment trivia
     Comment(String),
+    TrailingComment(String),
 
     // Literals & identifiers
     Int(u128),
@@ -58,8 +59,6 @@ pub enum TokenKind {
     KwDomain,
     KwOn,
     KwArea,
-    KwWire,
-    KwReg,
     KwInit,
     KwNext,
     KwNextWhen,
@@ -142,6 +141,7 @@ pub fn lex(file: FileId, src: &str, diags: &mut DiagnosticBag) -> Vec<Token> {
         src,
         bytes: src.as_bytes(),
         pos: 0,
+        had_code_on_line: false,
         diags,
     };
     lexer.lex_all()
@@ -152,6 +152,7 @@ struct Lexer<'a> {
     src: &'a str,
     bytes: &'a [u8],
     pos: usize,
+    had_code_on_line: bool,
     diags: &'a mut DiagnosticBag,
 }
 
@@ -164,6 +165,12 @@ impl<'a> Lexer<'a> {
                 break;
             }
             if let Some(tok) = self.next_token() {
+                if !matches!(
+                    tok.kind,
+                    TokenKind::Comment(_) | TokenKind::TrailingComment(_)
+                ) {
+                    self.had_code_on_line = true;
+                }
                 tokens.push(tok);
             }
         }
@@ -185,6 +192,9 @@ impl<'a> Lexer<'a> {
     fn skip_whitespace(&mut self) {
         while let Some(b) = self.peek() {
             if matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
+                if b == b'\n' {
+                    self.had_code_on_line = false;
+                }
                 self.pos += 1;
             } else {
                 break;
@@ -253,8 +263,13 @@ impl<'a> Lexer<'a> {
         let trimmed = raw.trim_end_matches('\r');
         let text = trimmed.strip_prefix(' ').unwrap_or(trimmed).to_string();
         let end = content_start + trimmed.len();
+        let kind = if self.had_code_on_line {
+            TokenKind::TrailingComment(text)
+        } else {
+            TokenKind::Comment(text)
+        };
         Token {
-            kind: TokenKind::Comment(text),
+            kind,
             span: Span::new(self.file, start, end),
         }
     }
@@ -263,11 +278,17 @@ impl<'a> Lexer<'a> {
         let start = self.pos;
         self.pos += 2; // skip "/*"
         while self.pos + 1 < self.bytes.len() {
+            if self.bytes[self.pos] == b'\n' {
+                self.had_code_on_line = false;
+            }
             if self.bytes[self.pos] == b'*' && self.bytes[self.pos + 1] == b'/' {
                 self.pos += 2;
                 return;
             }
             self.pos += 1;
+        }
+        if self.pos < self.bytes.len() && self.bytes[self.pos] == b'\n' {
+            self.had_code_on_line = false;
         }
         self.pos = self.bytes.len();
         self.diags.push(Diagnostic::error(
@@ -561,8 +582,6 @@ impl<'a> Lexer<'a> {
             "domain" => TokenKind::KwDomain,
             "on" => TokenKind::KwOn,
             "area" => TokenKind::KwArea,
-            "wire" => TokenKind::KwWire,
-            "reg" => TokenKind::KwReg,
             "init" => TokenKind::KwInit,
             "next" => TokenKind::KwNext,
             "next_when" => TokenKind::KwNextWhen,
@@ -766,7 +785,7 @@ mod tests {
 
     #[test]
     fn lexes_comments_with_utf8_crlf_and_indentation() {
-        let src = "// 计数器模块\r\n//  indented\n//\r\n// \n/* block 注释\n   multiline */ wire x;";
+        let src = "// 计数器模块\r\n//  indented\n//\r\n// \n/* block 注释\n   multiline */ x: Bool; // trailing\n// standalone after trailing";
         let tokens = lex_ok(src);
         assert_eq!(
             kinds(&tokens),
@@ -775,9 +794,12 @@ mod tests {
                 TokenKind::Comment(" indented".to_string()),
                 TokenKind::Comment("".to_string()),
                 TokenKind::Comment("".to_string()),
-                TokenKind::KwWire,
                 TokenKind::Ident("x".to_string()),
+                TokenKind::Colon,
+                TokenKind::KwBool,
                 TokenKind::Semi,
+                TokenKind::TrailingComment("trailing".to_string()),
+                TokenKind::Comment("standalone after trailing".to_string()),
                 TokenKind::Eof,
             ]
         );
@@ -789,12 +811,45 @@ mod tests {
     }
 
     #[test]
-    fn lexes_keywords_and_identifiers_including_wildcard() {
+    fn lexes_trailing_vs_standalone_comments_with_block_comments() {
         let src = concat!(
-            "import as const enum bundle module domain on area wire reg init ",
+            "// line 1 standalone\n",
+            "a = 1; // same line trailing\r\n",
+            "    // indented standalone\n",
+            "b = 2 /* inline block */ // still trailing\n",
+            "c = 3 /* multiline\n block */ // standalone after multiline block\n",
+        );
+        let tokens = lex_ok(src);
+        assert_eq!(
+            kinds(&tokens),
+            vec![
+                TokenKind::Comment("line 1 standalone".to_string()),
+                TokenKind::Ident("a".to_string()),
+                TokenKind::Eq,
+                TokenKind::Int(1),
+                TokenKind::Semi,
+                TokenKind::TrailingComment("same line trailing".to_string()),
+                TokenKind::Comment("indented standalone".to_string()),
+                TokenKind::Ident("b".to_string()),
+                TokenKind::Eq,
+                TokenKind::Int(2),
+                TokenKind::TrailingComment("still trailing".to_string()),
+                TokenKind::Ident("c".to_string()),
+                TokenKind::Eq,
+                TokenKind::Int(3),
+                TokenKind::Comment("standalone after multiline block".to_string()),
+                TokenKind::Eof,
+            ]
+        );
+    }
+
+    #[test]
+    fn lexes_keywords_and_identifiers_including_wildcard_and_removed_wire_reg() {
+        let src = concat!(
+            "import as const enum bundle module domain on area init ",
             "next next_when inst in out master slave for gen if else match ",
             "true false usize Bool Bits UInt SInt Vec Clock Reset async sync high low ",
-            "_ foo_1 uint bool reset"
+            "wire reg _ foo_1 uint bool reset"
         );
         let tokens = lex_ok(src);
         assert_eq!(
@@ -809,8 +864,6 @@ mod tests {
                 TokenKind::KwDomain,
                 TokenKind::KwOn,
                 TokenKind::KwArea,
-                TokenKind::KwWire,
-                TokenKind::KwReg,
                 TokenKind::KwInit,
                 TokenKind::KwNext,
                 TokenKind::KwNextWhen,
@@ -838,6 +891,8 @@ mod tests {
                 TokenKind::KwSync,
                 TokenKind::KwHigh,
                 TokenKind::KwLow,
+                TokenKind::Ident("wire".to_string()),
+                TokenKind::Ident("reg".to_string()),
                 TokenKind::Ident("_".to_string()),
                 TokenKind::Ident("foo_1".to_string()),
                 TokenKind::Ident("uint".to_string()),
@@ -963,7 +1018,7 @@ mod tests {
         assert_eq!(
             kinds(&tokens2),
             vec![
-                TokenKind::KwWire,
+                TokenKind::Ident("wire".to_string()),
                 TokenKind::Ident("a".to_string()),
                 TokenKind::Semi,
                 TokenKind::Eof,
@@ -989,7 +1044,10 @@ mod tests {
         assert_eq!(diags.items().len(), 2);
         assert_eq!(diags.items()[0].code, "E001");
         assert_eq!(diags.items()[1].code, "E001");
-        assert_eq!(kinds(&tokens), vec![TokenKind::KwWire, TokenKind::Eof]);
+        assert_eq!(
+            kinds(&tokens),
+            vec![TokenKind::Ident("wire".to_string()), TokenKind::Eof]
+        );
     }
 
     #[test]
@@ -1031,6 +1089,9 @@ mod tests {
         let tokens = lex(FileId(0), r#""bad\q" wire"#, &mut diags);
         assert_eq!(diags.items().len(), 1);
         assert_eq!(diags.items()[0].code, "E001");
-        assert_eq!(kinds(&tokens), vec![TokenKind::KwWire, TokenKind::Eof]);
+        assert_eq!(
+            kinds(&tokens),
+            vec![TokenKind::Ident("wire".to_string()), TokenKind::Eof]
+        );
     }
 }

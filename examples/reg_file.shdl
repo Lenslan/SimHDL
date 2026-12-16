@@ -3,25 +3,18 @@
 
 // 参数化单写单读寄存器堆
 module RegFile<WIDTH: usize = 16, DEPTH: usize = 8>(
-    // 系统时钟
-    clk:   in  Clock,
-    // 异步低有效复位
-    rst_n: in  Reset(async, low),
-    // 写使能信号
-    we:    in  Bool,
-    // 写地址
-    waddr: in  UInt<clog2(DEPTH)>,
-    // 写数据
-    wdata: in  UInt<WIDTH>,
-    // 读地址
-    raddr: in  UInt<clog2(DEPTH)>,
-    // 组合读数据输出
-    rdata: out UInt<WIDTH>,
+    clk:   in  Clock,             // 系统时钟
+    rst_n: in  Reset(async, low), // 异步低有效复位
+    we:    in  Bool,              // 写使能信号
+    waddr: in  UInt<clog2(DEPTH)>, // 写地址
+    wdata: in  UInt<WIDTH>,       // 写数据
+    raddr: in  UInt<clog2(DEPTH)>, // 读地址
+    rdata: out UInt<WIDTH>,       // 组合读数据输出
 ) {
     domain sys(clk, rst_n);
 
     // 寄存器存储阵列
-    reg mem: Vec<UInt<WIDTH>, DEPTH> init(0);
+    mem: Vec<UInt<WIDTH>, DEPTH> init(0);
 
     // 同步写端口控制
     area write_port {

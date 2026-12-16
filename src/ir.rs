@@ -57,6 +57,13 @@ pub fn enum_localparam_name(enum_name: &str, variant: &str) -> String {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParamIr {
+    pub name: String,
+    pub default_val: i128,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClockDomainIr {
     pub name: String,
     pub clk: String,
@@ -69,8 +76,10 @@ pub struct PortIr {
     pub name: String,
     pub dir: FieldDir,
     pub ty: FlatPortType,
+    pub width_expr: Option<String>,
     pub is_comb_reg: bool,
     pub comments: Vec<String>,
+    pub trailing_comment: Option<String>,
     pub span: Span,
 }
 
@@ -88,10 +97,13 @@ pub struct SignalIr {
     pub name: String,
     pub kind: SignalKind,
     pub ty: ScalarType,
+    pub width_expr: Option<String>,
     pub array_len: Option<usize>,
+    pub array_len_expr: Option<String>,
     pub is_comb_reg: bool,
     pub area: Option<String>,
     pub comments: Vec<String>,
+    pub trailing_comment: Option<String>,
     pub span: Span,
 }
 
@@ -116,9 +128,12 @@ impl LValueIr {
 pub enum CastKind {
     SignedWrap,
     UnsignedWrap,
-    Zext { from: usize, to: usize },
-    Sext { from: usize, to: usize },
-    Trunc { to: usize },
+    Zext { from: usize, to: usize },      // generated internally by .resize(N) on UInt/Bits when N > W
+    Sext { from: usize, to: usize },      // generated internally by .resize(N) on SInt when N > W
+    ResizeLow { from: usize, to: usize }, // .resize(N) when N < W: drop LSBs, keep high N bits x[W-1 : W-N]
+    Trunc { to: usize },                  // .trunc(N): drop MSBs, keep low N bits x[N-1 : 0]
+    Round { from: usize, to: usize },     // .round(N): drop low W-N bits with half-up rounding (+ x[W-N-1])
+    Sat { from: usize, to: usize },       // .sat(N): drop high W-N bits with saturation clamping
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -146,6 +161,10 @@ pub enum ExprIrKind {
     EnumLit {
         enum_name: String,
         variant: String,
+    },
+    ParamRef {
+        name: String,
+        value: i128,
     },
     Signal(String),
     Index {
@@ -212,6 +231,7 @@ pub enum StmtIr {
         lhs: LValueIr,
         rhs: ExprIr,
         comments: Vec<String>,
+        trailing_comment: Option<String>,
         span: Span,
     },
     If {
@@ -235,6 +255,7 @@ pub struct AssignIr {
     pub lhs: LValueIr,
     pub rhs: ExprIr,
     pub comments: Vec<String>,
+    pub trailing_comment: Option<String>,
     pub span: Span,
 }
 
@@ -267,19 +288,45 @@ pub struct AreaIr {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InstConnRhs {
+    Signal(String),
+    Expr(ExprIr),
+}
+
+impl InstConnRhs {
+    pub fn as_signal(&self) -> Option<&str> {
+        match self {
+            InstConnRhs::Signal(s) => Some(s.as_str()),
+            InstConnRhs::Expr(_) => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InstPortConn {
     pub port_name: String,
     pub dir: FieldDir,
-    pub signal: String,
+    pub rhs: InstConnRhs,
+    pub comments: Vec<String>,
+    pub trailing_comment: Option<String>,
     pub span: Span,
+}
+
+impl InstPortConn {
+    pub fn as_signal(&self) -> Option<&str> {
+        self.rhs.as_signal()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InstIr {
     pub name: String,
     pub module_name: String,
+    pub param_args: Vec<(String, i128)>,
     pub connections: Vec<InstPortConn>,
+    pub trailing_body_comments: Vec<String>,
     pub comments: Vec<String>,
+    pub trailing_comment: Option<String>,
     pub span: Span,
 }
 
@@ -287,6 +334,7 @@ pub struct InstIr {
 pub struct ModuleIr {
     pub name: String,
     pub source_file: String,
+    pub params: Vec<ParamIr>,
     pub param_summary: Vec<(String, i128)>,
     pub comments: Vec<String>,
     pub span: Span,
@@ -377,6 +425,11 @@ mod tests {
         let module = ModuleIr {
             name: "Counter".to_string(),
             source_file: "counter.shdl".to_string(),
+            params: vec![ParamIr {
+                name: "WIDTH".to_string(),
+                default_val: 8,
+                span,
+            }],
             param_summary: vec![("WIDTH".to_string(), 8)],
             comments: vec![],
             span,
@@ -403,8 +456,10 @@ mod tests {
                 name: "clk".to_string(),
                 dir: FieldDir::In,
                 ty: FlatPortType::Clock,
+                width_expr: None,
                 is_comb_reg: false,
                 comments: vec![],
+                trailing_comment: None,
                 span,
             }],
             signals: vec![SignalIr {
@@ -414,10 +469,13 @@ mod tests {
                     init: None,
                 },
                 ty: ScalarType::UInt(8),
+                width_expr: Some("WIDTH".to_string()),
                 array_len: None,
+                array_len_expr: None,
                 is_comb_reg: false,
                 area: None,
                 comments: vec![],
+                trailing_comment: None,
                 span,
             }],
             areas: vec![],

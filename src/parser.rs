@@ -40,30 +40,53 @@ impl<'a> Parser<'a> {
     // Token navigation & comment trivia helpers
     // -------------------------------------------------------------------------
 
-    /// Drain consecutive leading `//` comments at the exact current token position.
+    fn is_comment_token(kind: &TokenKind) -> bool {
+        matches!(
+            kind,
+            TokenKind::Comment(_) | TokenKind::TrailingComment(_)
+        )
+    }
+
+    /// Drain consecutive leading `//` comments (and any stray unconsumed trailing comments)
+    /// at the exact current token position.
     fn take_comments(&mut self) -> Vec<String> {
         let mut comments = Vec::new();
-        while let Some(Token {
-            kind: TokenKind::Comment(s),
-            ..
-        }) = self.tokens.get(self.pos)
-        {
-            comments.push(s.clone());
-            self.pos += 1;
+        while let Some(tok) = self.tokens.get(self.pos) {
+            match &tok.kind {
+                TokenKind::Comment(s) | TokenKind::TrailingComment(s) => {
+                    comments.push(s.clone());
+                    self.pos += 1;
+                }
+                _ => break,
+            }
         }
         comments
     }
 
+    /// Consume a single same-line trailing comment at the exact current token position.
+    /// Never consumes standalone `TokenKind::Comment` (which belongs to the next item).
+    fn take_trailing_comment(&mut self) -> Option<String> {
+        if let Some(Token {
+            kind: TokenKind::TrailingComment(s),
+            ..
+        }) = self.tokens.get(self.pos)
+        {
+            let s = s.clone();
+            self.pos += 1;
+            Some(s)
+        } else {
+            None
+        }
+    }
+
     /// Skip inline comments transparently without collecting them.
     fn skip_comments(&mut self) {
-        while matches!(
-            self.tokens.get(self.pos),
-            Some(Token {
-                kind: TokenKind::Comment(_),
-                ..
-            })
-        ) {
-            self.pos += 1;
+        while let Some(tok) = self.tokens.get(self.pos) {
+            if Self::is_comment_token(&tok.kind) {
+                self.pos += 1;
+            } else {
+                break;
+            }
         }
     }
 
@@ -71,7 +94,7 @@ impl<'a> Parser<'a> {
     fn peek_non_comment(&self, mut offset: usize) -> &Token {
         let mut idx = self.pos;
         while let Some(tok) = self.tokens.get(idx) {
-            if !matches!(tok.kind, TokenKind::Comment(_)) {
+            if !Self::is_comment_token(&tok.kind) {
                 if offset == 0 {
                     return tok;
                 }
@@ -349,10 +372,12 @@ impl<'a> Parser<'a> {
             self.sync_to_stmt_end();
             self.last_span
         });
+        let trailing_comment = self.take_trailing_comment();
         Some(ConstDecl {
             name,
             value,
             comments,
+            trailing_comment,
             span: start.merge(end),
         })
     }
@@ -406,13 +431,19 @@ impl<'a> Parser<'a> {
                 None
             };
             let var_end = value.as_ref().map(|e| e.span).unwrap_or(var_start);
+            let mut trailing_comment = self.take_trailing_comment();
+            let had_comma = self.eat(&TokenKind::Comma).is_some();
+            if had_comma && trailing_comment.is_none() {
+                trailing_comment = self.take_trailing_comment();
+            }
             variants.push(EnumVariant {
                 name: var_name,
                 value,
                 comments: var_comments,
+                trailing_comment,
                 span: var_start.merge(var_end),
             });
-            if self.eat(&TokenKind::Comma).is_none() && !self.at(&TokenKind::RBrace) {
+            if !had_comma && !self.at(&TokenKind::RBrace) {
                 let found = describe_token(self.peek_kind());
                 let span = self.peek_span();
                 self.error(
@@ -538,15 +569,21 @@ impl<'a> Parser<'a> {
                 self.sync_in_delim_list(&TokenKind::RBrace);
                 continue;
             };
+            let mut trailing_comment = self.take_trailing_comment();
+            let had_comma = self.eat(&TokenKind::Comma).is_some();
+            if had_comma && trailing_comment.is_none() {
+                trailing_comment = self.take_trailing_comment();
+            }
             fields.push(BundleFieldDecl {
                 name: field_name,
                 dir,
                 ty,
                 ty_span,
                 comments: field_comments,
+                trailing_comment,
                 span: field_start.merge(ty_span),
             });
-            if self.eat(&TokenKind::Comma).is_none() && !self.at(&TokenKind::RBrace) {
+            if !had_comma && !self.at(&TokenKind::RBrace) {
                 let found = describe_token(self.peek_kind());
                 let span = self.peek_span();
                 self.error(
@@ -609,15 +646,21 @@ impl<'a> Parser<'a> {
                 self.sync_in_delim_list(&TokenKind::RParen);
                 continue;
             };
+            let mut trailing_comment = self.take_trailing_comment();
+            let had_comma = self.eat(&TokenKind::Comma).is_some();
+            if had_comma && trailing_comment.is_none() {
+                trailing_comment = self.take_trailing_comment();
+            }
             ports.push(PortDecl {
                 name: port_name,
                 dir,
                 ty,
                 ty_span,
                 comments: port_comments,
+                trailing_comment,
                 span: port_start.merge(ty_span),
             });
-            if self.eat(&TokenKind::Comma).is_none() && !self.at(&TokenKind::RParen) {
+            if !had_comma && !self.at(&TokenKind::RParen) {
                 let found = describe_token(self.peek_kind());
                 let span = self.peek_span();
                 self.error(
@@ -829,12 +872,13 @@ impl<'a> Parser<'a> {
             TokenKind::KwDomain => self.parse_domain_decl(comments),
             TokenKind::KwOn => self.parse_on_domain(comments),
             TokenKind::KwConst => self.parse_const_decl(comments).map(ModuleItem::Const),
-            TokenKind::KwWire => self.parse_wire_decl(comments),
-            TokenKind::KwReg => self.parse_reg_decl(comments),
             TokenKind::KwInst => self.parse_inst_decl(comments),
             TokenKind::KwArea => self.parse_area_item(comments),
             TokenKind::KwFor => self.parse_for_item(comments),
             TokenKind::KwGen => self.parse_gen_if_item(comments),
+            TokenKind::Ident(_) if matches!(self.peek_kind_at(1), TokenKind::Colon) => {
+                self.parse_signal_decl(comments)
+            }
             _ => self.parse_stmt(comments).map(ModuleItem::Stmt),
         }
     }
@@ -872,11 +916,13 @@ impl<'a> Parser<'a> {
             self.sync_to_stmt_end();
             self.last_span
         });
+        let trailing_comment = self.take_trailing_comment();
         Some(ModuleItem::Domain {
             name,
             clk,
             rst,
             comments,
+            trailing_comment,
             span: start.merge(end),
         })
     }
@@ -896,9 +942,8 @@ impl<'a> Parser<'a> {
         })
     }
 
-    fn parse_wire_decl(&mut self, comments: Vec<String>) -> Option<ModuleItem> {
-        let start = self.bump().span; // KwWire
-        let Some((name, _)) = self.expect_ident() else {
+    fn parse_signal_decl(&mut self, comments: Vec<String>) -> Option<ModuleItem> {
+        let Some((name, start)) = self.expect_ident() else {
             self.sync_to_stmt_end();
             return None;
         };
@@ -910,44 +955,45 @@ impl<'a> Parser<'a> {
             self.sync_to_stmt_end();
             return None;
         };
-        let init_expr = if self.eat(&TokenKind::Eq).is_some() {
+
+        if self.eat(&TokenKind::Eq).is_some() {
             let Some(expr) = self.parse_expr(false) else {
                 self.sync_to_stmt_end();
                 return None;
             };
-            Some(expr)
-        } else {
-            None
-        };
-        let end = self.expect(&TokenKind::Semi).unwrap_or_else(|| {
-            self.sync_to_stmt_end();
-            self.last_span
-        });
-        Some(ModuleItem::Wire {
-            name,
-            ty,
-            ty_span,
-            init_expr,
-            comments,
-            span: start.merge(end),
-        })
-    }
-
-    fn parse_reg_decl(&mut self, comments: Vec<String>) -> Option<ModuleItem> {
-        let start = self.bump().span; // KwReg
-        let Some((name, _)) = self.expect_ident() else {
-            self.sync_to_stmt_end();
-            return None;
-        };
-        if self.expect(&TokenKind::Colon).is_none() {
-            self.sync_to_stmt_end();
-            return None;
+            if matches!(
+                self.peek_kind(),
+                TokenKind::KwInit | TokenKind::KwNext | TokenKind::KwNextWhen
+            ) || matches!(self.peek_kind(), TokenKind::Ident(s) if s == "asReg")
+            {
+                let span = self.peek_span();
+                self.error(
+                    "cannot combine combinational `= expr` binding with register clauses (`asReg`, `init`, `next`, `next_when`)",
+                    span,
+                );
+                self.sync_to_stmt_end();
+                return None;
+            }
+            let end = self.expect(&TokenKind::Semi).unwrap_or_else(|| {
+                self.sync_to_stmt_end();
+                self.last_span
+            });
+            let trailing_comment = self.take_trailing_comment();
+            return Some(ModuleItem::Signal {
+                name,
+                ty,
+                ty_span,
+                init_expr: Some(expr),
+                as_reg: false,
+                next: None,
+                init: None,
+                comments,
+                trailing_comment,
+                span: start.merge(end),
+            });
         }
-        let Some((ty, ty_span)) = self.parse_type_expr() else {
-            self.sync_to_stmt_end();
-            return None;
-        };
 
+        let mut as_reg = false;
         let mut next: Option<RegNext> = None;
         let mut init: Option<Expr> = None;
 
@@ -963,7 +1009,7 @@ impl<'a> Parser<'a> {
                     let clause_end = self.expect(&TokenKind::RParen).unwrap_or(self.last_span);
                     if init.is_some() {
                         self.error(
-                            "duplicate `init` clause in `reg` declaration",
+                            "duplicate `init` clause in signal declaration",
                             clause_start.merge(clause_end),
                         );
                     } else if let Some(v) = val {
@@ -980,7 +1026,7 @@ impl<'a> Parser<'a> {
                     let clause_end = self.expect(&TokenKind::RParen).unwrap_or(self.last_span);
                     if next.is_some() {
                         self.error(
-                            "duplicate `next`/`next_when` clause in `reg` declaration",
+                            "duplicate `next`/`next_when` clause in signal declaration",
                             clause_start.merge(clause_end),
                         );
                     } else if let Some(v) = val {
@@ -1003,28 +1049,58 @@ impl<'a> Parser<'a> {
                     let clause_end = self.expect(&TokenKind::RParen).unwrap_or(self.last_span);
                     if next.is_some() {
                         self.error(
-                            "duplicate `next`/`next_when` clause in `reg` declaration",
+                            "duplicate `next`/`next_when` clause in signal declaration",
                             clause_start.merge(clause_end),
                         );
                     } else if let (Some(c), Some(v)) = (cond, val) {
                         next = Some(RegNext::NextWhen { cond: c, val: v });
                     }
                 }
+                TokenKind::Ident(s) if s == "asReg" => {
+                    let clause_start = self.bump().span;
+                    if self.expect(&TokenKind::LParen).is_none() {
+                        self.sync_to_stmt_end();
+                        return None;
+                    }
+                    let clause_end = self.expect(&TokenKind::RParen).unwrap_or(self.last_span);
+                    if as_reg {
+                        self.error(
+                            "duplicate `asReg()` clause in signal declaration",
+                            clause_start.merge(clause_end),
+                        );
+                    } else {
+                        as_reg = true;
+                    }
+                }
                 _ => break,
             }
+        }
+
+        if self.at(&TokenKind::Eq) {
+            let span = self.peek_span();
+            self.error(
+                "cannot combine register clauses (`asReg`, `init`, `next`, `next_when`) with combinational `= expr` binding",
+                span,
+            );
+            self.sync_to_stmt_end();
+            return None;
         }
 
         let end = self.expect(&TokenKind::Semi).unwrap_or_else(|| {
             self.sync_to_stmt_end();
             self.last_span
         });
-        Some(ModuleItem::Reg {
+        let trailing_comment = self.take_trailing_comment();
+        Some(ModuleItem::Signal {
             name,
             ty,
             ty_span,
+            init_expr: None,
+            as_reg,
             next,
             init,
             comments,
+            trailing_comment,
             span: start.merge(end),
         })
     }
@@ -1057,6 +1133,10 @@ impl<'a> Parser<'a> {
         let mut bindings = Vec::new();
         while !self.at(&TokenKind::RParen) && !self.at_eof() {
             let before = self.pos;
+            let binding_comments = self.take_comments();
+            if self.at(&TokenKind::RParen) || self.at_eof() {
+                break;
+            }
             let Some((port, b_start)) = self.expect_ident() else {
                 self.sync_in_delim_list(&TokenKind::RParen);
                 if self.pos == before {
@@ -1064,16 +1144,26 @@ impl<'a> Parser<'a> {
                 }
                 continue;
             };
-            match self.peek_kind() {
+            let binding = match self.peek_kind() {
                 TokenKind::Eq => {
                     self.bump();
                     if let Some(expr) = self.parse_expr(false) {
                         let b_span = b_start.merge(expr.span);
-                        bindings.push(PortBinding::Assign {
-                            port,
-                            expr,
-                            span: b_span,
-                        });
+                        let mut trailing_comment = self.take_trailing_comment();
+                        let had_comma = self.eat(&TokenKind::Comma).is_some();
+                        if had_comma && trailing_comment.is_none() {
+                            trailing_comment = self.take_trailing_comment();
+                        }
+                        (
+                            PortBinding::Assign {
+                                port,
+                                expr,
+                                comments: binding_comments,
+                                trailing_comment,
+                                span: b_span,
+                            },
+                            had_comma,
+                        )
                     } else {
                         self.sync_in_delim_list(&TokenKind::RParen);
                         continue;
@@ -1083,11 +1173,21 @@ impl<'a> Parser<'a> {
                     self.bump();
                     if let Some(target) = self.parse_expr(false) {
                         let b_span = b_start.merge(target.span);
-                        bindings.push(PortBinding::Connect {
-                            port,
-                            target,
-                            span: b_span,
-                        });
+                        let mut trailing_comment = self.take_trailing_comment();
+                        let had_comma = self.eat(&TokenKind::Comma).is_some();
+                        if had_comma && trailing_comment.is_none() {
+                            trailing_comment = self.take_trailing_comment();
+                        }
+                        (
+                            PortBinding::Connect {
+                                port,
+                                target,
+                                comments: binding_comments,
+                                trailing_comment,
+                                span: b_span,
+                            },
+                            had_comma,
+                        )
                     } else {
                         self.sync_in_delim_list(&TokenKind::RParen);
                         continue;
@@ -1103,8 +1203,10 @@ impl<'a> Parser<'a> {
                     self.sync_in_delim_list(&TokenKind::RParen);
                     continue;
                 }
-            }
-            if self.eat(&TokenKind::Comma).is_none() && !self.at(&TokenKind::RParen) {
+            };
+            let (binding, had_comma) = binding;
+            bindings.push(binding);
+            if !had_comma && !self.at(&TokenKind::RParen) {
                 let found = describe_token(self.peek_kind());
                 let span = self.peek_span();
                 self.error(
@@ -1117,18 +1219,22 @@ impl<'a> Parser<'a> {
                 self.bump();
             }
         }
+        let trailing_body_comments = self.take_comments();
         self.expect(&TokenKind::RParen);
 
         let end = self.expect(&TokenKind::Semi).unwrap_or_else(|| {
             self.sync_to_stmt_end();
             self.last_span
         });
+        let trailing_comment = self.take_trailing_comment();
         Some(ModuleItem::Inst {
             name,
             module,
             type_args,
             bindings,
+            trailing_body_comments,
             comments,
+            trailing_comment,
             span: start.merge(end),
         })
     }
@@ -1285,46 +1391,71 @@ impl<'a> Parser<'a> {
             return None;
         };
         let start = lhs.span;
-        let is_connect = match self.peek_kind() {
+        match self.peek_kind() {
             TokenKind::Eq => {
                 self.bump();
-                false
+                let Some(rhs) = self.parse_expr(false) else {
+                    self.sync_to_stmt_end();
+                    return None;
+                };
+                let end = self.expect(&TokenKind::Semi).unwrap_or_else(|| {
+                    self.sync_to_stmt_end();
+                    self.last_span
+                });
+                let trailing_comment = self.take_trailing_comment();
+                Some(Stmt::Assign {
+                    lhs,
+                    rhs,
+                    comments,
+                    trailing_comment,
+                    span: start.merge(end),
+                })
             }
             TokenKind::Connect => {
                 self.bump();
-                true
+                let Some(rhs) = self.parse_expr(false) else {
+                    self.sync_to_stmt_end();
+                    return None;
+                };
+                let end = self.expect(&TokenKind::Semi).unwrap_or_else(|| {
+                    self.sync_to_stmt_end();
+                    self.last_span
+                });
+                let trailing_comment = self.take_trailing_comment();
+                Some(Stmt::Connect {
+                    lhs,
+                    rhs,
+                    comments,
+                    trailing_comment,
+                    span: start.merge(end),
+                })
+            }
+            TokenKind::Semi => {
+                let end = self.bump().span;
+                let trailing_comment = self.take_trailing_comment();
+                if matches!(
+                    &lhs.kind,
+                    ExprKind::MethodCall { method, .. }
+                        if method == "setWhen" || method == "clearWhen"
+                ) {
+                    Some(Stmt::MethodAction {
+                        expr: lhs,
+                        comments,
+                        trailing_comment,
+                        span: start.merge(end),
+                    })
+                } else {
+                    self.error("expected `=` or `<>` after expression", end);
+                    None
+                }
             }
             _ => {
                 let found = describe_token(self.peek_kind());
                 let span = self.peek_span();
                 self.error(format!("expected `=` or `<>` in statement, found {found}"), span);
                 self.sync_to_stmt_end();
-                return None;
+                None
             }
-        };
-        let Some(rhs) = self.parse_expr(false) else {
-            self.sync_to_stmt_end();
-            return None;
-        };
-        let end = self.expect(&TokenKind::Semi).unwrap_or_else(|| {
-            self.sync_to_stmt_end();
-            self.last_span
-        });
-        let span = start.merge(end);
-        if is_connect {
-            Some(Stmt::Connect {
-                lhs,
-                rhs,
-                comments,
-                span,
-            })
-        } else {
-            Some(Stmt::Assign {
-                lhs,
-                rhs,
-                comments,
-                span,
-            })
         }
     }
 
@@ -1841,7 +1972,7 @@ fn infix_binding_power(kind: &TokenKind) -> Option<(BinaryOp, u8, u8)> {
 
 fn describe_token(kind: &TokenKind) -> String {
     match kind {
-        TokenKind::Comment(_) => "comment".to_string(),
+        TokenKind::Comment(_) | TokenKind::TrailingComment(_) => "comment".to_string(),
         TokenKind::Int(v) => format!("integer `{v}`"),
         TokenKind::SizedInt(_) => "sized integer literal".to_string(),
         TokenKind::Str(_) => "string literal".to_string(),
@@ -1855,8 +1986,6 @@ fn describe_token(kind: &TokenKind) -> String {
         TokenKind::KwDomain => "`domain`".to_string(),
         TokenKind::KwOn => "`on`".to_string(),
         TokenKind::KwArea => "`area`".to_string(),
-        TokenKind::KwWire => "`wire`".to_string(),
-        TokenKind::KwReg => "`reg`".to_string(),
         TokenKind::KwInit => "`init`".to_string(),
         TokenKind::KwNext => "`next`".to_string(),
         TokenKind::KwNextWhen => "`next_when`".to_string(),
@@ -1974,13 +2103,13 @@ module AccCounter<WIDTH: usize = 8, MAX_VAL: usize = 100>(
     domain sys(clk, rst_n);
 
     // 累加器寄存器
-    reg acc:     UInt<WIDTH> init(0);
-    reg valid_q: Bool init(false);
+    acc:     UInt<WIDTH> init(0);
+    valid_q: Bool init(false);
 
     // 具名 area：累加控制
     area acc_ctrl {
         // 达到上限标志
-        wire is_max: Bool = (acc == MAX_VAL);
+        is_max: Bool = (acc == MAX_VAL);
         // 使能时更新累加器
         if en {
             if is_max {
@@ -2059,7 +2188,7 @@ module AccCounter<WIDTH: usize = 8, MAX_VAL: usize = 100>(
                 && matches!(&args[0].kind, ExprKind::Ident(s) if s == "WIDTH")
         ));
 
-        // Module items: domain, 2 regs, named area, anon area, 2 direct assigns
+        // Module items: domain, 2 signals, named area, anon area, 2 direct assigns
         assert_eq!(m.items.len(), 7);
         assert!(matches!(
             &m.items[0],
@@ -2068,13 +2197,27 @@ module AccCounter<WIDTH: usize = 8, MAX_VAL: usize = 100>(
         ));
         assert!(matches!(
             &m.items[1],
-            ModuleItem::Reg { name, init: Some(Expr { kind: ExprKind::Int(0), .. }), next: None, comments, .. }
-                if name == "acc" && comments == &["累加器寄存器"]
+            ModuleItem::Signal {
+                name,
+                init_expr: None,
+                as_reg: false,
+                init: Some(Expr { kind: ExprKind::Int(0), .. }),
+                next: None,
+                comments,
+                ..
+            } if name == "acc" && comments == &["累加器寄存器"]
         ));
         assert!(matches!(
             &m.items[2],
-            ModuleItem::Reg { name, init: Some(Expr { kind: ExprKind::Bool(false), .. }), next: None, comments, .. }
-                if name == "valid_q" && comments.is_empty()
+            ModuleItem::Signal {
+                name,
+                init_expr: None,
+                as_reg: false,
+                init: Some(Expr { kind: ExprKind::Bool(false), .. }),
+                next: None,
+                comments,
+                ..
+            } if name == "valid_q" && comments.is_empty()
         ));
 
         // Named area acc_ctrl
@@ -2092,7 +2235,7 @@ module AccCounter<WIDTH: usize = 8, MAX_VAL: usize = 100>(
         assert_eq!(area_items.len(), 2);
         assert!(matches!(
             &area_items[0],
-            ModuleItem::Wire { name, init_expr: Some(_), comments, .. }
+            ModuleItem::Signal { name, init_expr: Some(_), as_reg: false, next: None, init: None, comments, .. }
                 if name == "is_max" && comments == &["达到上限标志"]
         ));
         let ModuleItem::Stmt(Stmt::If {
@@ -2147,15 +2290,18 @@ module AccCounter<WIDTH: usize = 8, MAX_VAL: usize = 100>(
     }
 
     #[test]
-    fn parses_reg_clauses_in_any_order_and_rejects_duplicates() {
+    fn parses_signal_clauses_in_any_order_and_rejects_duplicates() {
         let src = r#"
-module RegTest(clk: in Clock, rst: in Reset(sync, high), en: in Bool, d: in UInt<8>) {
+module SigTest(clk: in Clock, rst: in Reset(sync, high), en: in Bool, d: in UInt<8>) {
     domain sys(clk, rst);
-    reg r0: UInt<8>;
-    reg r1: UInt<8> init(0) next(d);
-    reg r2: UInt<8> next(d) init(0);
-    reg r3: UInt<8> next_when(en, d) init(1);
-    reg r4: UInt<8> init(2) next_when(en, d);
+    w0: UInt<8>;
+    w1: UInt<8> = d;
+    pipe: UInt<8> asReg();
+    r1: UInt<8> init(0) next(d);
+    r2: UInt<8> next(d) init(0);
+    r3: UInt<8> next_when(en, d) init(1);
+    r4: UInt<8> init(2) next_when(en, d) asReg();
+    r5: UInt<8> asReg() init(0) next(d);
 }
 "#;
         let ast = parse_ok(src);
@@ -2171,30 +2317,42 @@ module RegTest(clk: in Clock, rst: in Reset(sync, high), en: in Bool, d: in UInt
         );
         assert!(matches!(
             &m.items[1],
-            ModuleItem::Reg { name, next: None, init: None, .. } if name == "r0"
+            ModuleItem::Signal { name, init_expr: None, as_reg: false, next: None, init: None, .. } if name == "w0"
         ));
         assert!(matches!(
             &m.items[2],
-            ModuleItem::Reg { name, next: Some(RegNext::Next(_)), init: Some(_), .. } if name == "r1"
+            ModuleItem::Signal { name, init_expr: Some(_), as_reg: false, next: None, init: None, .. } if name == "w1"
         ));
         assert!(matches!(
             &m.items[3],
-            ModuleItem::Reg { name, next: Some(RegNext::Next(_)), init: Some(_), .. } if name == "r2"
+            ModuleItem::Signal { name, init_expr: None, as_reg: true, next: None, init: None, .. } if name == "pipe"
         ));
         assert!(matches!(
             &m.items[4],
-            ModuleItem::Reg { name, next: Some(RegNext::NextWhen { .. }), init: Some(_), .. } if name == "r3"
+            ModuleItem::Signal { name, as_reg: false, next: Some(RegNext::Next(_)), init: Some(_), .. } if name == "r1"
         ));
         assert!(matches!(
             &m.items[5],
-            ModuleItem::Reg { name, next: Some(RegNext::NextWhen { .. }), init: Some(_), .. } if name == "r4"
+            ModuleItem::Signal { name, as_reg: false, next: Some(RegNext::Next(_)), init: Some(_), .. } if name == "r2"
+        ));
+        assert!(matches!(
+            &m.items[6],
+            ModuleItem::Signal { name, as_reg: false, next: Some(RegNext::NextWhen { .. }), init: Some(_), .. } if name == "r3"
+        ));
+        assert!(matches!(
+            &m.items[7],
+            ModuleItem::Signal { name, as_reg: true, next: Some(RegNext::NextWhen { .. }), init: Some(_), .. } if name == "r4"
+        ));
+        assert!(matches!(
+            &m.items[8],
+            ModuleItem::Signal { name, as_reg: true, next: Some(RegNext::Next(_)), init: Some(_), .. } if name == "r5"
         ));
 
         // Duplicate init -> E002
         let mut diags1 = DiagnosticBag::new();
         let _ = parse_str(
             FileId(0),
-            "module M() { reg x: UInt<8> init(0) init(1); }",
+            "module M() { x: UInt<8> init(0) init(1); }",
             &mut diags1,
         );
         assert!(diags1.has_errors());
@@ -2204,11 +2362,33 @@ module RegTest(clk: in Clock, rst: in Reset(sync, high), en: in Bool, d: in UInt
         let mut diags2 = DiagnosticBag::new();
         let _ = parse_str(
             FileId(0),
-            "module M() { reg x: UInt<8> next(a) next_when(en, b); }",
+            "module M() { x: UInt<8> next(a) next_when(en, b); }",
             &mut diags2,
         );
         assert!(diags2.has_errors());
         assert_eq!(diags2.items()[0].code, "E002");
+
+        // Duplicate asReg() -> E002
+        let mut diags3 = DiagnosticBag::new();
+        let _ = parse_str(
+            FileId(0),
+            "module M() { x: UInt<8> asReg() asReg(); }",
+            &mut diags3,
+        );
+        assert!(diags3.has_errors());
+        assert_eq!(diags3.items()[0].code, "E002");
+
+        // Mixing `= expr` with register clauses -> E002
+        for bad in [
+            "module M() { x: UInt<8> = 0 init(0); }",
+            "module M() { x: UInt<8> init(0) = 0; }",
+            "module M() { x: UInt<8> = 0 asReg(); }",
+        ] {
+            let mut diags = DiagnosticBag::new();
+            let _ = parse_str(FileId(0), bad, &mut diags);
+            assert!(diags.has_errors(), "expected E002 for `{bad}`");
+            assert_eq!(diags.items()[0].code, "E002");
+        }
     }
 
     #[test]
@@ -2430,8 +2610,8 @@ module Top<N: usize = 4>(
     domain dom_a(clk_a, rst_n);
     domain dom_b(clk_b);
 
-    wire mid: Handshake<8>;
-    wire state: FsmState;
+    mid: Handshake<8>;
+    state: FsmState;
 
     inst u_sub = SubMod<8, N>(
         clk = clk_a,
@@ -2439,7 +2619,7 @@ module Top<N: usize = 4>(
     );
 
     on dom_b {
-        reg sync_q: Bool next(cdc_sync(bus.ch.valid));
+        sync_q: Bool next(cdc_sync(bus.ch.valid));
     }
 
     for i in 0..N {
@@ -2654,11 +2834,11 @@ module AngleTest(
     #[test]
     fn recovers_from_syntax_errors_without_panicking_or_hanging() {
         let malformed_cases = [
-            "module Bad(clk: in Clock { wire a: Bool = ; reg b: ; a + b; }",
+            "module Bad(clk: in Clock { a: Bool = ; b: ; a + b; }",
             "enum Broken : UInt< { A = , B }",
             "module Unclosed(a: in Bool) { area { if en { a = 1; ",
             "bundle B<W: usize = > { f: ??? UInt<8> }",
-            "module M() { wire x: Bits<8> = {}; wire y: Bits<8> = {4{}}; }",
+            "module M() { x: Bits<8> = {}; y: Bits<8> = {4{}}; }",
             "@@@ ??? ;;; }}}",
         ];
 
@@ -2677,7 +2857,7 @@ module AngleTest(
         let mut diags_rec = DiagnosticBag::new();
         let ast_rec = parse_str(
             FileId(0),
-            "import 123; const X: = ; module Ok() { wire w: Bool = true; }",
+            "import 123; const X: = ; module Ok() { w: Bool = true; }",
             &mut diags_rec,
         );
         assert!(diags_rec.has_errors());
@@ -2714,7 +2894,7 @@ module AngleTest(
         let mut diags_no_eof = DiagnosticBag::new();
         let _ = parse(
             &[Token {
-                kind: TokenKind::KwWire,
+                kind: TokenKind::Ident("wire".to_string()),
                 span: Span::new(fid, 0, 4),
             }],
             &mut diags_no_eof,
@@ -2831,15 +3011,15 @@ module ElseComments<MODE: usize = 0>(
 ) {
     // 模块级 gen if
     gen if MODE == 0 {
-        wire w0: Bool = a;
+        w0: Bool = a;
     }
     // 备选生成分支
     else gen if MODE == 1 {
-        wire w1: Bool = b;
+        w1: Bool = b;
     }
     // 默认生成分支
     else {
-        wire w2: Bool = false;
+        w2: Bool = false;
     }
 
     area {
@@ -2952,5 +3132,222 @@ module ElseComments<MODE: usize = 0>(
         };
         assert_eq!(sg2_comments, &["语句级 else gen if"]);
         assert_eq!(sg2_else_comments, &["语句级兜底 else"]);
+    }
+
+    #[test]
+    fn parses_trailing_comments_and_inst_body_comments() {
+        let src = r#"
+const MAX_VAL: usize = 100; // 上限常量
+
+enum Mode : UInt<2> {
+    Idle = 0, // 空闲态
+    Run  = 1  // 运行态（无尾逗号）
+}
+
+bundle Bus<W: usize = 8> {
+    valid: out Bool, // 有效
+    ready: in  Bool  // 就绪（无尾逗号）
+}
+
+module TrailingDemo<WIDTH: usize = 8>(
+    clk: in Clock, // 主时钟
+    // 下一个端口的独立注释
+    rst_n: in Reset(async, low),
+    en: in Bool,
+    tx: master Bus<WIDTH> // 最后端口无逗号
+) {
+    domain sys(clk, rst_n); // 默认域
+
+    acc: UInt<WIDTH> init(0); // 累加器
+    pipe: UInt<8> asReg(); // 流水线寄存器
+    valid_q: Bool init(false);
+    is_max: Bool;
+    mid: Bus<WIDTH>;
+
+    inst u0 = Sub(
+        // 时钟绑定注释
+        clk = clk, // 绑定行尾注释
+        tx <> mid // 连接行尾注释（无逗号）
+        // dbg_out = open,
+        // 结尾注释
+    ); // 实例行尾注释
+
+    is_max = (acc == MAX_VAL); // 赋值行尾注释
+    tx <> mid; // 连接行尾注释
+    valid_q.setWhen(en); // 置位行尾注释
+}
+"#;
+        let ast = parse_ok(src);
+        assert_eq!(ast.items.len(), 4);
+
+        // ConstDecl trailing comment
+        let TopItem::Const(c) = &ast.items[0] else {
+            panic!("expected const");
+        };
+        assert_eq!(c.trailing_comment.as_deref(), Some("上限常量"));
+
+        // EnumVariant trailing comments (with and without trailing comma)
+        let TopItem::Enum(e) = &ast.items[1] else {
+            panic!("expected enum");
+        };
+        assert_eq!(e.variants[0].trailing_comment.as_deref(), Some("空闲态"));
+        assert_eq!(
+            e.variants[1].trailing_comment.as_deref(),
+            Some("运行态（无尾逗号）")
+        );
+
+        // BundleFieldDecl trailing comments
+        let TopItem::Bundle(b) = &ast.items[2] else {
+            panic!("expected bundle");
+        };
+        assert_eq!(b.fields[0].trailing_comment.as_deref(), Some("有效"));
+        assert_eq!(
+            b.fields[1].trailing_comment.as_deref(),
+            Some("就绪（无尾逗号）")
+        );
+
+        // Module ports
+        let TopItem::Module(m) = &ast.items[3] else {
+            panic!("expected module");
+        };
+        assert_eq!(m.ports[0].trailing_comment.as_deref(), Some("主时钟"));
+        assert_eq!(m.ports[1].comments, vec!["下一个端口的独立注释"]);
+        assert_eq!(m.ports[1].trailing_comment, None);
+        assert_eq!(
+            m.ports[3].trailing_comment.as_deref(),
+            Some("最后端口无逗号")
+        );
+
+        // Domain
+        assert!(matches!(
+            &m.items[0],
+            ModuleItem::Domain { trailing_comment, .. }
+                if trailing_comment.as_deref() == Some("默认域")
+        ));
+
+        // Signals
+        assert!(matches!(
+            &m.items[1],
+            ModuleItem::Signal { name, trailing_comment, .. }
+                if name == "acc" && trailing_comment.as_deref() == Some("累加器")
+        ));
+        assert!(matches!(
+            &m.items[2],
+            ModuleItem::Signal { name, as_reg: true, trailing_comment, .. }
+                if name == "pipe" && trailing_comment.as_deref() == Some("流水线寄存器")
+        ));
+
+        // Inst with binding leading/trailing comments, trailing_body_comments, and inst trailing_comment
+        let ModuleItem::Inst {
+            bindings,
+            trailing_body_comments,
+            trailing_comment,
+            ..
+        } = &m.items[6]
+        else {
+            panic!("expected inst");
+        };
+        assert_eq!(bindings.len(), 2);
+        assert!(matches!(
+            &bindings[0],
+            PortBinding::Assign { port, comments, trailing_comment, .. }
+                if port == "clk"
+                && comments == &["时钟绑定注释"]
+                && trailing_comment.as_deref() == Some("绑定行尾注释")
+        ));
+        assert!(matches!(
+            &bindings[1],
+            PortBinding::Connect { port, comments, trailing_comment, .. }
+                if port == "tx"
+                && comments.is_empty()
+                && trailing_comment.as_deref() == Some("连接行尾注释（无逗号）")
+        ));
+        assert_eq!(trailing_body_comments, &["dbg_out = open,", "结尾注释"]);
+        assert_eq!(trailing_comment.as_deref(), Some("实例行尾注释"));
+
+        // Stmt::Assign, Stmt::Connect, Stmt::MethodAction trailing comments
+        assert!(matches!(
+            &m.items[7],
+            ModuleItem::Stmt(Stmt::Assign { trailing_comment, .. })
+                if trailing_comment.as_deref() == Some("赋值行尾注释")
+        ));
+        assert!(matches!(
+            &m.items[8],
+            ModuleItem::Stmt(Stmt::Connect { trailing_comment, .. })
+                if trailing_comment.as_deref() == Some("连接行尾注释")
+        ));
+        assert!(matches!(
+            &m.items[9],
+            ModuleItem::Stmt(Stmt::MethodAction { trailing_comment, .. })
+                if trailing_comment.as_deref() == Some("置位行尾注释")
+        ));
+    }
+
+    #[test]
+    fn parses_set_when_and_clear_when_method_actions() {
+        let src = r#"
+module ActionDemo(en: in Bool, clr: in Bool) {
+    valid_q: Bool init(false);
+    // 置位
+    valid_q.setWhen(en);
+    valid_q.clearWhen(clr);
+    area {
+        valid_q.setWhen(en).clearWhen(clr);
+    }
+}
+"#;
+        let ast = parse_ok(src);
+        let TopItem::Module(m) = &ast.items[0] else {
+            panic!("expected module");
+        };
+        assert!(matches!(
+            &m.items[1],
+            ModuleItem::Stmt(Stmt::MethodAction {
+                expr: Expr {
+                    kind: ExprKind::MethodCall { method, args, .. },
+                    ..
+                },
+                comments,
+                ..
+            }) if method == "setWhen" && args.len() == 1 && comments == &["置位"]
+        ));
+        assert!(matches!(
+            &m.items[2],
+            ModuleItem::Stmt(Stmt::MethodAction {
+                expr: Expr {
+                    kind: ExprKind::MethodCall { method, args, .. },
+                    ..
+                },
+                ..
+            }) if method == "clearWhen" && args.len() == 1
+        ));
+        let ModuleItem::Area { items, .. } = &m.items[3] else {
+            panic!("expected area");
+        };
+        assert!(matches!(
+            &items[0],
+            ModuleItem::Stmt(Stmt::MethodAction {
+                expr: Expr {
+                    kind: ExprKind::MethodCall { base, method, .. },
+                    ..
+                },
+                ..
+            }) if method == "clearWhen"
+                && matches!(
+                    &base.kind,
+                    ExprKind::MethodCall { method: inner, .. } if inner == "setWhen"
+                )
+        ));
+
+        // Non-action expression/method statement must emit E002
+        for bad in [
+            "module M(x: in UInt<8>) { x.zext(16); }",
+            "module M(a: in Bool, b: in Bool) { a && b; }",
+        ] {
+            let mut diags = DiagnosticBag::new();
+            let _ = parse_str(FileId(0), bad, &mut diags);
+            assert!(diags.has_errors(), "expected E002 for `{bad}`");
+            assert_eq!(diags.items()[0].code, "E002");
+        }
     }
 }

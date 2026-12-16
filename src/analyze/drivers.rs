@@ -264,14 +264,16 @@ fn check_module_drivers(
         for conn in &inst.connections {
             match conn.dir {
                 FieldDir::Out => {
-                    register_driver(
-                        DriverKey::Whole(conn.signal.clone()),
-                        conn.span,
-                        &input_ports,
-                        &mut drivers,
-                        &module.name,
-                        diags,
-                    );
+                    if let Some(sig) = conn.as_signal() {
+                        register_driver(
+                            DriverKey::Whole(sig.to_string()),
+                            conn.span,
+                            &input_ports,
+                            &mut drivers,
+                            &module.name,
+                            diags,
+                        );
+                    }
                 }
                 FieldDir::In => {
                     connected_in_ports.insert(conn.port_name.as_str());
@@ -665,6 +667,7 @@ mod tests {
         let module = ModuleIr {
             name: "M".to_string(),
             source_file: "m.shdl".to_string(),
+            params: vec![],
             param_summary: vec![],
             comments: vec![],
             span,
@@ -674,8 +677,10 @@ mod tests {
                 name: "din".to_string(),
                 dir: FieldDir::In,
                 ty: FlatPortType::Scalar(ScalarType::Bool),
+                width_expr: None,
                 is_comb_reg: false,
                 comments: vec![],
+                trailing_comment: None,
                 span,
             }],
             signals: vec![],
@@ -687,6 +692,7 @@ mod tests {
                     lhs: LValueIr::Signal("din".to_string()),
                     rhs: ExprIr::new(ExprIrKind::BoolLit(true), ScalarType::Bool, span),
                     comments: vec![],
+                    trailing_comment: None,
                     span,
                 }],
                 comb_blocks: vec![],

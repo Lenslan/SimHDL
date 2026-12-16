@@ -1,12 +1,12 @@
-// 多层级子模块例化与双参数特化顶层示例（演示多文件 import 与 <> 整包连线）
-// Hierarchical top module instantiating two distinct AccCounter specializations
+// 多层级子模块例化与 Verilog parameter 参数化顶层示例（演示同线注释、例化内注释与直连绑定）
+// Hierarchical top module instantiating parameterized AccCounter with two parameter sets
 import "./handshake.shdl";
 import "./acc_counter.shdl";
 
 // 双通道累加器顶层集成模块
 module HierarchyTop(
-    clk:        in     Clock,// 全局系统时钟
-    rst_n:      in     Reset(async, low),// 全局异步低有效复位
+    clk:        in     Clock,             // 全局系统时钟
+    rst_n:      in     Reset(async, low), // 全局异步低有效复位
     // 8-bit 通道使能与输入
     en_narrow:  in     Bool,
     din_narrow: in     UInt<8>,
@@ -31,8 +31,11 @@ module HierarchyTop(
     inst u_acc_wide = AccCounter<16, 255>(
         clk   = clk,
         rst_n = rst_n,
-        en    = en_wide,
-        din   = din_wide,
-        tx    <> tx_wide,
+        // en  = en_wide,
+        // din = din_wide,
+        // tx  <> tx_wide,
     );
+    tx_wide <> u_acc_wide.tx;
+    u_acc_wide.din = din_wide;
+    u_acc_wide.en  = din_wide[0];
 }

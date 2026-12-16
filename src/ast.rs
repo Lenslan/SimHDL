@@ -27,6 +27,7 @@ pub struct ConstDecl {
     pub name: String,
     pub value: Expr,
     pub comments: Vec<String>,
+    pub trailing_comment: Option<String>,
     pub span: Span,
 }
 
@@ -44,6 +45,7 @@ pub struct EnumVariant {
     pub name: String,
     pub value: Option<Expr>,
     pub comments: Vec<String>,
+    pub trailing_comment: Option<String>,
     pub span: Span,
 }
 
@@ -69,6 +71,7 @@ pub struct BundleFieldDecl {
     pub ty: TypeExpr,
     pub ty_span: Span,
     pub comments: Vec<String>,
+    pub trailing_comment: Option<String>,
     pub span: Span,
 }
 
@@ -88,6 +91,7 @@ pub struct PortDecl {
     pub ty: TypeExpr,
     pub ty_span: Span,
     pub comments: Vec<String>,
+    pub trailing_comment: Option<String>,
     pub span: Span,
 }
 
@@ -124,22 +128,28 @@ pub enum PortBinding {
     Assign {
         port: String,
         expr: Expr,
+        comments: Vec<String>,
+        trailing_comment: Option<String>,
         span: Span,
     },
     Connect {
         port: String,
         target: Expr,
+        comments: Vec<String>,
+        trailing_comment: Option<String>,
         span: Span,
     },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(clippy::large_enum_variant)]
 pub enum ModuleItem {
     Domain {
         name: String,
         clk: String,
         rst: Option<String>,
         comments: Vec<String>,
+        trailing_comment: Option<String>,
         span: Span,
     },
     OnDomain {
@@ -149,21 +159,16 @@ pub enum ModuleItem {
         span: Span,
     },
     Const(ConstDecl),
-    Wire {
+    Signal {
         name: String,
         ty: TypeExpr,
         ty_span: Span,
         init_expr: Option<Expr>,
-        comments: Vec<String>,
-        span: Span,
-    },
-    Reg {
-        name: String,
-        ty: TypeExpr,
-        ty_span: Span,
+        as_reg: bool,
         next: Option<RegNext>,
         init: Option<Expr>,
         comments: Vec<String>,
+        trailing_comment: Option<String>,
         span: Span,
     },
     Inst {
@@ -171,7 +176,9 @@ pub enum ModuleItem {
         module: String,
         type_args: Vec<Expr>,
         bindings: Vec<PortBinding>,
+        trailing_body_comments: Vec<String>,
         comments: Vec<String>,
+        trailing_comment: Option<String>,
         span: Span,
     },
     Area {
@@ -220,12 +227,20 @@ pub enum Stmt {
         lhs: Expr,
         rhs: Expr,
         comments: Vec<String>,
+        trailing_comment: Option<String>,
         span: Span,
     },
     Connect {
         lhs: Expr,
         rhs: Expr,
         comments: Vec<String>,
+        trailing_comment: Option<String>,
+        span: Span,
+    },
+    MethodAction {
+        expr: Expr,
+        comments: Vec<String>,
+        trailing_comment: Option<String>,
         span: Span,
     },
     If {

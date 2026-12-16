@@ -5,49 +5,44 @@ import "./fir_cfg.json" as cfg;
 const TAPS:   usize = cfg.coeffs.len();
 const DATA_W: usize = cfg.data_width;
 const PROD_W: usize = DATA_W * 2;
-const ACC_W:  usize = PROD_W + 2;
+const EXT_W:  usize = PROD_W + 2;
+const ACC_W:  usize = EXT_W + 2;
 
 // 参数化有符号 FIR 抽头运算单元
 module FirTapBank(
-    // 系统时钟
-    clk:      in  Clock,
-    // 异步低有效复位
-    rst_n:    in  Reset(async, low),
-    // 各抽头有符号输入样本
-    din:      in  Vec<SInt<DATA_W>, TAPS>,
-    // 截断后的滤波输出
-    dout:     out SInt<PROD_W>,
-    // 全精度符号扩展累加结果
-    acc_full: out SInt<ACC_W>,
+    clk:      in  Clock,                   // 系统时钟
+    rst_n:    in  Reset(async, low),       // 异步低有效复位
+    din:      in  Vec<SInt<DATA_W>, TAPS>, // 各抽头有符号输入样本
+    dout:     out SInt<PROD_W>,            // 舍入后的滤波输出
+    acc_full: out SInt<ACC_W>,             // 全精度符号扩展累加结果
 ) {
     domain sys(clk, rst_n);
 
     // 各抽头符号扩展后的乘积数组
-    wire tap_ext: Vec<SInt<ACC_W>, TAPS>;
+    tap_ext: Vec<SInt<EXT_W>, TAPS>;
 
     // 编译期按 JSON 系数表展开独立抽头计算区
     for i in 0..cfg.coeffs.len() {
-        // 抽头乘法与符号位扩展
+        // 抽头乘法与自动符号位扩展
         area tap {
-            wire coeff: SInt<DATA_W> = cfg.coeffs[i];
-            wire prod:  SInt<PROD_W> = din[i] * coeff;
-            tap_ext[i] = prod.sext(ACC_W);
+            coeff: SInt<DATA_W> = cfg.coeffs[i];
+            prod = din[i] * coeff;
+            tap_ext[i] = prod.resize(EXT_W);
         }
     }
 
-    // 抽头加法树
-    wire sum_lo:  SInt<ACC_W> = tap_ext[0] + tap_ext[1];
-    wire sum_hi:  SInt<ACC_W> = tap_ext[2] + tap_ext[3];
-    wire acc_sum: SInt<ACC_W> = sum_lo + sum_hi;
+    // 抽头加法树（+ 自动返回 W+1 位宽并自动推断信号类型）
+    sum_lo  = tap_ext[0] + tap_ext[1];
+    sum_hi  = tap_ext[2] + tap_ext[3];
+    acc_sum = sum_lo + sum_hi;
 
     // 由 JSON enable_pipe 开关控制的可选输出流水线寄存器
     gen if cfg.enable_pipe {
-        // 输出流水线寄存器
-        reg pipe_sum: SInt<ACC_W> next(acc_sum) init(0);
+        pipe_sum: SInt<ACC_W> next(acc_sum) init(0); // 输出流水线寄存器
         acc_full = pipe_sum;
-        dout     = pipe_sum.trunc(PROD_W);
+        dout     = pipe_sum.round(PROD_W);
     } else {
         acc_full = acc_sum;
-        dout     = acc_sum.trunc(PROD_W);
+        dout     = acc_sum.sat(PROD_W);
     }
 }

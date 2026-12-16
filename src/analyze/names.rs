@@ -179,6 +179,18 @@ pub fn check_names(design: &DesignIr, diags: &mut DiagnosticBag) {
 fn check_module_names(module: &ModuleIr, diags: &mut DiagnosticBag) {
     let mut namespace: HashMap<String, (&'static str, Span)> = HashMap::new();
 
+    // 0. Module parameters
+    for param in &module.params {
+        check_ident(
+            &param.name,
+            "parameter",
+            param.span,
+            &module.name,
+            &mut namespace,
+            diags,
+        );
+    }
+
     // 1. Module ports
     for port in &module.ports {
         check_ident(

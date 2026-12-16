@@ -1,5 +1,5 @@
-// 枚举状态机控制路径示例（演示 enum localparam、穷尽 match 与默认覆盖组合逻辑）
-// Enum FSM controller with exhaustive match and combinational default-override outputs
+// 枚举状态机控制路径示例（演示 enum localparam、穷尽 match 与无关键字信号声明）
+// Enum FSM controller with exhaustive match and keyword-free signal declarations
 
 // 控制器状态编码
 enum FsmState : UInt<2> {
@@ -11,47 +11,40 @@ enum FsmState : UInt<2> {
 
 // 数据流主控状态机
 module FsmCtrl(
-    // 系统时钟
-    clk:   in  Clock,
-    // 异步低有效复位
-    rst_n: in  Reset(async, low),
-    // 启动脉冲
-    start: in  Bool,
-    // 缓冲排空标志
-    empty: in  Bool,
-    // 完成应答信号
-    ack:   in  Bool,
-    // 忙状态输出
-    busy:  out Bool,
-    // 排空刷新输出
-    flush: out Bool,
-    // 完成标志输出
-    done:  out Bool,
+    clk:   in  Clock,             // 系统时钟
+    rst_n: in  Reset(async, low), // 异步低有效复位
+    start: in  Bool,              // 启动脉冲
+    empty: in  Bool,              // 缓冲排空标志
+    ack:   in  Bool,              // 完成应答信号
+    busy:  out Bool,              // 忙状态输出
+    flush: out Bool,              // 排空刷新输出
+    done:  out Bool,              // 完成标志输出
 ) {
     domain sys(clk, rst_n);
 
-    // 当前状态寄存器
-    reg state: FsmState init(FsmState::Idle);
+    state:      FsmState next(next_state) init(FsmState::Idle); // 当前状态寄存器
+    next_state: FsmState;                                       // 次态组合译码信号
 
-    // 状态转移时序逻辑
-    area state_reg {
+    // 状态转移组合逻辑
+    area next_state_logic {
+        next_state = state;
         match state {
             FsmState::Idle => {
                 if start {
-                    state = FsmState::Run;
+                    next_state = FsmState::Run;
                 }
             }
             FsmState::Run => {
                 if empty {
-                    state = FsmState::Drain;
+                    next_state = FsmState::Drain;
                 }
             }
             FsmState::Drain => {
-                state = FsmState::Done;
+                next_state = FsmState::Done;
             }
             FsmState::Done => {
                 if ack {
-                    state = FsmState::Idle;
+                    next_state = FsmState::Idle;
                 }
             }
         }

@@ -10,11 +10,13 @@ use crate::elaborate::types::{
     flatten_port, flatten_signal_type, BundleField, FieldDir, FlatPortType, ResetKind,
     ResolvedBundle, ResolvedType, ScalarType,
 };
-use crate::elaborate::{format_const_suffix, Elaborator};
+use crate::elaborate::{
+    expr_uses_any, format_const_suffix, is_verilog_param_arith_expr, Elaborator,
+};
 use crate::ir::{
-    AreaIr, AssignIr, CastKind, ClockDomainIr, CombBlockIr, EnumIr, ExprIr, ExprIrKind, InstIr,
-    InstPortConn, LValueIr, MatchArmIr, MatchPatIr, ModuleIr, PortIr, SeqBlockIr, SignalIr,
-    SignalKind, StmtIr,
+    AreaIr, AssignIr, CastKind, ClockDomainIr, CombBlockIr, EnumIr, ExprIr, ExprIrKind,
+    InstConnRhs, InstIr, InstPortConn, LValueIr, MatchArmIr, MatchPatIr, ModuleIr, PortIr,
+    SeqBlockIr, SignalIr, SignalKind, StmtIr,
 };
 use crate::lexer::{IntBase, SizedInt};
 use crate::span::{FileId, Span};
@@ -87,7 +89,16 @@ enum ValueRef {
     ClockOrReset {
         name: String,
         ty: FlatPortType,
+        inst_port: Option<(usize, String, FieldDir)>,
     },
+}
+
+#[derive(Debug, Clone)]
+struct AreaExport {
+    verilog_prefix: String,
+    ty: ResolvedType,
+    is_reg: bool,
+    domain: Option<String>,
 }
 
 enum PathOutcome {
@@ -100,8 +111,11 @@ enum PathOutcome {
 struct InstFlatPort {
     dir: FieldDir,
     ty: FlatPortType,
-    bound_signal: Option<String>,
+    bound_rhs: Option<InstConnRhs>,
     inline_bound: bool,
+    direct_post_segment: Option<usize>,
+    comments: Vec<String>,
+    trailing_comment: Option<String>,
     span: Span,
 }
 
@@ -112,7 +126,9 @@ struct InstanceRecord {
     ports: Vec<ResolvedPort>,
     flat_ports: HashMap<String, InstFlatPort>,
     port_order: Vec<String>,
+    trailing_body_comments: Vec<String>,
     comments: Vec<String>,
+    trailing_comment: Option<String>,
     span: Span,
 }
 
@@ -150,6 +166,7 @@ enum DeferredItem<'ast> {
         ty: ResolvedType,
         init_expr: &'ast Expr,
         comments: &'ast [String],
+        trailing_comment: &'ast Option<String>,
         span: Span,
     },
     RegNext {
@@ -159,6 +176,7 @@ enum DeferredItem<'ast> {
         init_ir: Option<ExprIr>,
         next: &'ast RegNext,
         comments: &'ast [String],
+        trailing_comment: &'ast Option<String>,
         span: Span,
     },
     InstBindings {
@@ -206,16 +224,27 @@ pub(crate) fn lower_module(
     temp_name: &str,
     param_summary: Vec<(String, i128)>,
     const_env: ConstEnv,
-) -> (ModuleIr, Vec<ResolvedPort>) {
+    emit_param_refs: bool,
+) -> (ModuleIr, Vec<ResolvedPort>, bool) {
     let source_file = elab
         .sm
         .try_get(mod_fid)
         .map(|f| f.path.display().to_string())
         .unwrap_or_default();
 
+    let mut param_subst = HashMap::new();
+    if emit_param_refs {
+        for p in &decl.params {
+            param_subst.insert(p.name.clone(), p.name.clone());
+        }
+    }
+
     let mut lowerer = ModuleLowerer {
         elab,
         const_env,
+        param_subst,
+        emit_param_refs,
+        used_non_generic_param_cast: false,
         loop_vars: HashMap::new(),
         active_for_loops: Vec::new(),
         domains: Vec::new(),
@@ -226,10 +255,11 @@ pub(crate) fn lower_module(
         signals: Vec::new(),
         signal_index: HashMap::new(),
         symbol_scopes: vec![HashMap::new()],
+        area_exports: HashMap::new(),
         instances: Vec::new(),
         areas: Vec::new(),
-        top_assigns: Vec::new(),
-        top_span: None,
+        top_entries: Vec::new(),
+        top_segment_id: 0,
     };
 
     lowerer.lower_ports(&decl.ports);
@@ -241,14 +271,16 @@ pub(crate) fn lower_module(
 
     let deferred = lowerer.register_top_items(&decl.items);
     lowerer.lower_deferred_top_items(deferred);
-    lowerer.flush_top_assigns();
+    lowerer.flush_top_segment();
 
     let instances = lowerer.finalize_instances();
     let resolved_ports = lowerer.resolved_ports.clone();
+    let still_param_generic = emit_param_refs && !lowerer.used_non_generic_param_cast;
 
     let mut module_ir = ModuleIr {
         name: temp_name.to_string(),
         source_file,
+        params: Vec::new(),
         param_summary,
         comments: decl.comments.clone(),
         span: decl.span,
@@ -262,12 +294,15 @@ pub(crate) fn lower_module(
 
     module_ir.enums = collect_used_enums(&module_ir, &lowerer.elab.enums);
 
-    (module_ir, resolved_ports)
+    (module_ir, resolved_ports, still_param_generic)
 }
 
 struct ModuleLowerer<'a, 'b> {
     elab: &'b mut Elaborator<'a>,
     const_env: ConstEnv,
+    param_subst: HashMap<String, String>,
+    emit_param_refs: bool,
+    used_non_generic_param_cast: bool,
     loop_vars: HashMap<String, usize>,
     active_for_loops: Vec<(String, i128)>,
     domains: Vec<ClockDomainIr>,
@@ -278,10 +313,11 @@ struct ModuleLowerer<'a, 'b> {
     signals: Vec<SignalIr>,
     signal_index: HashMap<String, usize>,
     symbol_scopes: Vec<HashMap<String, SymbolEntry>>,
+    area_exports: HashMap<String, HashMap<String, AreaExport>>,
     instances: Vec<InstanceRecord>,
     areas: Vec<AreaIr>,
-    top_assigns: Vec<AssignIr>,
-    top_span: Option<Span>,
+    top_entries: Vec<AreaEntry>,
+    top_segment_id: usize,
 }
 
 // =============================================================================
@@ -546,6 +582,13 @@ impl<'a, 'b> ModuleLowerer<'a, 'b> {
         resolve_type(self.elab, ty, ty_span, &self.const_env, &mut stack)
     }
 
+    fn collect_width_exprs(&self, ty: &TypeExpr, is_signal: bool) -> Vec<Option<String>> {
+        if !self.emit_param_refs || self.param_subst.is_empty() {
+            return Vec::new();
+        }
+        collect_type_width_exprs(self.elab, ty, &self.param_subst, &self.const_env, is_signal)
+    }
+
     fn lower_ports(&mut self, port_decls: &[crate::ast::PortDecl]) {
         for p in port_decls {
             let Some(ty) = self.resolve_ty(&p.ty, p.ty_span) else {
@@ -553,6 +596,7 @@ impl<'a, 'b> ModuleLowerer<'a, 'b> {
             };
             validate_port_dir_and_type(self.elab.diags, &p.name, p.dir, &ty, p.span);
 
+            let width_exprs = self.collect_width_exprs(&p.ty, false);
             let flat = flatten_port(&p.name, p.dir, &ty);
             for (idx, fp) in flat.into_iter().enumerate() {
                 let port_idx = self.ports.len();
@@ -561,11 +605,17 @@ impl<'a, 'b> ModuleLowerer<'a, 'b> {
                     name: fp.name,
                     dir: fp.dir,
                     ty: fp.ty,
+                    width_expr: width_exprs.get(idx).cloned().flatten(),
                     is_comb_reg: false,
                     comments: if idx == 0 {
                         p.comments.clone()
                     } else {
                         Vec::new()
+                    },
+                    trailing_comment: if idx == 0 {
+                        p.trailing_comment.clone()
+                    } else {
+                        None
                     },
                     span: p.span,
                 });
@@ -763,7 +813,9 @@ impl<'a, 'b> ModuleLowerer<'a, 'b> {
         ty: &ResolvedType,
         kind: SignalKind,
         area_name: Option<String>,
+        width_exprs: &[Option<String>],
         comments: &[String],
+        trailing_comment: &Option<String>,
         span: Span,
     ) -> Vec<String> {
         let flat = flatten_signal_type(verilog_prefix, ty);
@@ -782,7 +834,9 @@ impl<'a, 'b> ModuleLowerer<'a, 'b> {
                 name: fs.name,
                 kind: kind.clone(),
                 ty: fs.ty,
+                width_expr: width_exprs.get(idx).cloned().flatten(),
                 array_len: fs.array_len,
+                array_len_expr: None,
                 is_comb_reg: false,
                 area: area_name.clone(),
                 comments: if idx == 0 {
@@ -790,8 +844,28 @@ impl<'a, 'b> ModuleLowerer<'a, 'b> {
                 } else {
                     Vec::new()
                 },
+                trailing_comment: if idx == 0 {
+                    trailing_comment.clone()
+                } else {
+                    None
+                },
                 span,
             });
+        }
+
+        if let Some(ref aname) = area_name {
+            self.area_exports
+                .entry(aname.clone())
+                .or_default()
+                .insert(
+                    source_name.to_string(),
+                    AreaExport {
+                        verilog_prefix: verilog_prefix.to_string(),
+                        ty: ty.clone(),
+                        is_reg,
+                        domain: domain.clone(),
+                    },
+                );
         }
 
         self.define_symbol(
@@ -807,6 +881,80 @@ impl<'a, 'b> ModuleLowerer<'a, 'b> {
         names
     }
 
+    /// Pre-registers explicit `ModuleItem::Signal` declarations inside a named `area`
+    /// into `area_exports` during Pass 1 so forward references (`area_name.sig`) work.
+    fn preregister_area_exports(&mut self, area_name: &str, items: &[ModuleItem]) {
+        self.const_env.push_scope();
+        let saved_subst = self.param_subst.clone();
+        self.preregister_area_exports_inner(area_name, items);
+        self.param_subst = saved_subst;
+        self.const_env.pop_scope();
+    }
+
+    fn preregister_area_exports_inner(&mut self, area_name: &str, items: &[ModuleItem]) {
+        for item in items {
+            match item {
+                ModuleItem::Const(c) => {
+                    let mut scratch = DiagnosticBag::new();
+                    if let Some(val) = eval_const_expr(&c.value, &self.const_env, &mut scratch) {
+                        self.const_env.define(c.name.clone(), val);
+                    }
+                }
+                ModuleItem::GenIf {
+                    cond,
+                    then_items,
+                    else_items,
+                    ..
+                } => {
+                    let mut scratch = DiagnosticBag::new();
+                    if let Some(ConstVal::Bool(taken)) =
+                        eval_const_expr(cond, &self.const_env, &mut scratch)
+                    {
+                        let branch = if taken { then_items } else { else_items };
+                        self.preregister_area_exports_inner(area_name, branch);
+                    }
+                }
+                ModuleItem::Signal {
+                    name,
+                    ty,
+                    ty_span,
+                    as_reg,
+                    next,
+                    init,
+                    ..
+                } => {
+                    let mut scratch = DiagnosticBag::new();
+                    std::mem::swap(self.elab.diags, &mut scratch);
+                    let rty = self.resolve_ty(ty, *ty_span);
+                    std::mem::swap(self.elab.diags, &mut scratch);
+                    if let Some(rty) = rty {
+                        if !rty.contains_clock_or_reset() {
+                            let is_reg = *as_reg || init.is_some() || next.is_some();
+                            let verilog_prefix = format!("{area_name}_{name}");
+                            self.area_exports
+                                .entry(area_name.to_string())
+                                .or_default()
+                                .insert(
+                                    name.clone(),
+                                    AreaExport {
+                                        verilog_prefix,
+                                        ty: rty,
+                                        is_reg,
+                                        domain: if is_reg {
+                                            self.current_domain.clone()
+                                        } else {
+                                            None
+                                        },
+                                    },
+                                );
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
     // =========================================================================
     // 3. Pass 1 Registration & Pass 2 Lowering (Module & Area Items)
     // =========================================================================
@@ -820,6 +968,15 @@ impl<'a, 'b> ModuleLowerer<'a, 'b> {
                 }
                 ModuleItem::Const(c) => {
                     if let Some(val) = eval_const_expr(&c.value, &self.const_env, self.elab.diags) {
+                        if self.emit_param_refs && expr_uses_any_key(&c.value, &self.param_subst) {
+                            if let Some(formatted) = format_verilog_param_expr(
+                                &c.value,
+                                &self.param_subst,
+                                &self.const_env,
+                            ) {
+                                self.param_subst.insert(c.name.clone(), formatted);
+                            }
+                        }
                         self.const_env.define(c.name.clone(), val);
                     }
                 }
@@ -864,15 +1021,36 @@ impl<'a, 'b> ModuleLowerer<'a, 'b> {
                         out.append(&mut branch_deferred);
                     }
                 }
-                ModuleItem::Wire {
+                ModuleItem::Signal {
                     name,
                     ty,
                     ty_span,
                     init_expr,
+                    as_reg,
+                    next,
+                    init,
                     comments,
+                    trailing_comment,
                     span,
                 } => {
-                    if let Some(rty) = self.resolve_ty(ty, *ty_span) {
+                    let is_reg = *as_reg || init.is_some() || next.is_some();
+                    let verilog_name = self.append_loop_suffix(name, 0);
+                    if is_reg {
+                        if let Some(def) = self.register_reg_decl(
+                            name,
+                            &verilog_name,
+                            ty,
+                            *ty_span,
+                            next,
+                            init,
+                            None,
+                            comments,
+                            trailing_comment,
+                            *span,
+                        ) {
+                            out.push(def);
+                        }
+                    } else if let Some(rty) = self.resolve_ty(ty, *ty_span) {
                         if rty.contains_clock_or_reset() {
                             self.elab.diags.push(
                                 Diagnostic::error(
@@ -884,14 +1062,16 @@ impl<'a, 'b> ModuleLowerer<'a, 'b> {
                             );
                             continue;
                         }
-                        let verilog_name = self.append_loop_suffix(name, 0);
+                        let width_exprs = self.collect_width_exprs(ty, true);
                         self.register_signal_ir(
                             name,
                             &verilog_name,
                             &rty,
                             SignalKind::Wire,
                             None,
+                            &width_exprs,
                             comments,
+                            trailing_comment,
                             *span,
                         );
                         if let Some(init) = init_expr {
@@ -900,33 +1080,10 @@ impl<'a, 'b> ModuleLowerer<'a, 'b> {
                                 ty: rty,
                                 init_expr: init,
                                 comments,
+                                trailing_comment,
                                 span: *span,
                             });
                         }
-                    }
-                }
-                ModuleItem::Reg {
-                    name,
-                    ty,
-                    ty_span,
-                    next,
-                    init,
-                    comments,
-                    span,
-                } => {
-                    let verilog_name = self.append_loop_suffix(name, 0);
-                    if let Some(def) = self.register_reg_decl(
-                        name,
-                        &verilog_name,
-                        ty,
-                        *ty_span,
-                        next,
-                        init,
-                        None,
-                        comments,
-                        *span,
-                    ) {
-                        out.push(def);
                     }
                 }
                 ModuleItem::Inst {
@@ -934,12 +1091,20 @@ impl<'a, 'b> ModuleLowerer<'a, 'b> {
                     module,
                     type_args,
                     bindings,
+                    trailing_body_comments,
                     comments,
+                    trailing_comment,
                     span,
                 } => {
-                    if let Some(inst_idx) =
-                        self.register_inst(name, module, type_args, comments, *span)
-                    {
+                    if let Some(inst_idx) = self.register_inst(
+                        name,
+                        module,
+                        type_args,
+                        trailing_body_comments,
+                        comments,
+                        trailing_comment,
+                        *span,
+                    ) {
                         out.push(DeferredItem::InstBindings { inst_idx, bindings });
                     }
                 }
@@ -949,6 +1114,10 @@ impl<'a, 'b> ModuleLowerer<'a, 'b> {
                     comments,
                     span,
                 } => {
+                    if let Some(raw_name) = name {
+                        let final_name = self.append_loop_suffix(raw_name, 0);
+                        self.preregister_area_exports(&final_name, area_items);
+                    }
                     out.push(DeferredItem::Area {
                         name: name.as_deref(),
                         items: area_items,
@@ -993,6 +1162,7 @@ impl<'a, 'b> ModuleLowerer<'a, 'b> {
         init: &Option<Expr>,
         area_name: Option<String>,
         comments: &'ast [String],
+        trailing_comment: &'ast Option<String>,
         span: Span,
     ) -> Option<DeferredItem<'ast>> {
         let rty = self.resolve_ty(ty, ty_span)?;
@@ -1046,6 +1216,7 @@ impl<'a, 'b> ModuleLowerer<'a, 'b> {
             None
         };
 
+        let width_exprs = self.collect_width_exprs(ty, true);
         self.register_signal_ir(
             source_name,
             verilog_prefix,
@@ -1055,7 +1226,9 @@ impl<'a, 'b> ModuleLowerer<'a, 'b> {
                 init: init_ir.clone(),
             },
             area_name,
+            &width_exprs,
             comments,
+            trailing_comment,
             span,
         );
 
@@ -1066,6 +1239,7 @@ impl<'a, 'b> ModuleLowerer<'a, 'b> {
             init_ir,
             next: n,
             comments,
+            trailing_comment,
             span,
         })
     }
@@ -1125,12 +1299,15 @@ impl<'a, 'b> ModuleLowerer<'a, 'b> {
         Some(ir)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn register_inst(
         &mut self,
         source_name: &str,
         module: &str,
         type_args: &[Expr],
+        trailing_body_comments: &[String],
         comments: &[String],
+        trailing_comment: &Option<String>,
         span: Span,
     ) -> Option<usize> {
         let mut eval_args = Vec::with_capacity(type_args.len());
@@ -1185,8 +1362,11 @@ impl<'a, 'b> ModuleLowerer<'a, 'b> {
                     InstFlatPort {
                         dir: fp.dir,
                         ty: fp.ty,
-                        bound_signal: None,
+                        bound_rhs: None,
                         inline_bound: false,
+                        direct_post_segment: None,
+                        comments: Vec::new(),
+                        trailing_comment: None,
                         span,
                     },
                 );
@@ -1201,7 +1381,9 @@ impl<'a, 'b> ModuleLowerer<'a, 'b> {
             ports: cached.ports,
             flat_ports,
             port_order,
+            trailing_body_comments: trailing_body_comments.to_vec(),
             comments: comments.to_vec(),
+            trailing_comment: trailing_comment.clone(),
             span,
         });
         self.define_symbol(source_name.to_string(), SymbolEntry::Instance(inst_idx));
@@ -1216,12 +1398,18 @@ impl<'a, 'b> ModuleLowerer<'a, 'b> {
                     ty,
                     init_expr,
                     comments,
+                    trailing_comment,
                     span,
                 } => {
-                    if let Some(assign) =
-                        self.lower_wire_init_assign(&verilog_name, &ty, init_expr, comments, span)
-                    {
-                        self.push_top_assign(assign);
+                    if let Some(assign) = self.lower_wire_init_assign(
+                        &verilog_name,
+                        &ty,
+                        init_expr,
+                        comments,
+                        trailing_comment,
+                        span,
+                    ) {
+                        self.top_entries.push(AreaEntry::WireInit(assign));
                     }
                 }
                 DeferredItem::RegNext {
@@ -1231,6 +1419,7 @@ impl<'a, 'b> ModuleLowerer<'a, 'b> {
                     init_ir,
                     next,
                     comments,
+                    trailing_comment,
                     span,
                 } => {
                     if let Some(seq) = self.lower_reg_next_block(
@@ -1240,9 +1429,10 @@ impl<'a, 'b> ModuleLowerer<'a, 'b> {
                         init_ir,
                         next,
                         comments,
+                        trailing_comment,
                         span,
                     ) {
-                        self.flush_top_assigns();
+                        self.flush_top_segment();
                         self.areas.push(AreaIr {
                             name: None,
                             comments: Vec::new(),
@@ -1258,11 +1448,11 @@ impl<'a, 'b> ModuleLowerer<'a, 'b> {
                     self.lower_inst_bindings(inst_idx, bindings);
                 }
                 DeferredItem::OnDomain { domain, items: inner } => {
-                    self.flush_top_assigns();
+                    self.flush_top_segment();
                     let prev = self.current_domain.clone();
                     self.current_domain = domain;
                     self.lower_deferred_top_items(inner);
-                    self.flush_top_assigns();
+                    self.flush_top_segment();
                     self.current_domain = prev;
                 }
                 DeferredItem::Area {
@@ -1271,7 +1461,7 @@ impl<'a, 'b> ModuleLowerer<'a, 'b> {
                     comments,
                     span,
                 } => {
-                    self.flush_top_assigns();
+                    self.flush_top_segment();
                     self.lower_area(name, area_items, comments, span);
                 }
                 DeferredItem::For {
@@ -1286,9 +1476,34 @@ impl<'a, 'b> ModuleLowerer<'a, 'b> {
                 }
                 DeferredItem::Stmt(stmt) => {
                     let mut stmts = Vec::new();
-                    self.lower_stmt(stmt, true, &mut stmts);
+                    let mut inferred_seqs = Vec::new();
+                    self.lower_stmt_with_ctx(
+                        stmt,
+                        true,
+                        true,
+                        None,
+                        0,
+                        None,
+                        &mut inferred_seqs,
+                        &mut stmts,
+                    );
                     for s in stmts {
-                        self.emit_top_stmt(s);
+                        self.top_entries.push(AreaEntry::Stmt(s));
+                    }
+                    if !inferred_seqs.is_empty() {
+                        self.flush_top_segment();
+                        for seq in inferred_seqs {
+                            let span = seq.span;
+                            self.areas.push(AreaIr {
+                                name: None,
+                                comments: Vec::new(),
+                                local_signals: Vec::new(),
+                                assigns: Vec::new(),
+                                comb_blocks: Vec::new(),
+                                seq_blocks: vec![seq],
+                                span,
+                            });
+                        }
                     }
                 }
             }
@@ -1350,6 +1565,7 @@ impl<'a, 'b> ModuleLowerer<'a, 'b> {
             .collect();
         area_comments.extend(comments.iter().cloned());
 
+        let saved_subst = self.param_subst.clone();
         self.push_scopes();
 
         let mut work = AreaWork::default();
@@ -1363,6 +1579,7 @@ impl<'a, 'b> ModuleLowerer<'a, 'b> {
         );
 
         self.pop_scopes();
+        self.param_subst = saved_subst;
 
         let area_ir = self.project_area(final_name, area_comments, work, span);
         self.areas.push(area_ir);
@@ -1416,6 +1633,15 @@ impl<'a, 'b> ModuleLowerer<'a, 'b> {
                 }
                 ModuleItem::Const(c) => {
                     if let Some(val) = eval_const_expr(&c.value, &self.const_env, self.elab.diags) {
+                        if self.emit_param_refs && expr_uses_any_key(&c.value, &self.param_subst) {
+                            if let Some(formatted) = format_verilog_param_expr(
+                                &c.value,
+                                &self.param_subst,
+                                &self.const_env,
+                            ) {
+                                self.param_subst.insert(c.name.clone(), formatted);
+                            }
+                        }
                         self.const_env.define(c.name.clone(), val);
                     }
                 }
@@ -1436,15 +1662,44 @@ impl<'a, 'b> ModuleLowerer<'a, 'b> {
                         out.append(&mut branch_deferred);
                     }
                 }
-                ModuleItem::Wire {
+                ModuleItem::Signal {
                     name,
                     ty,
                     ty_span,
                     init_expr,
+                    as_reg,
+                    next,
+                    init,
                     comments,
+                    trailing_comment,
                     span,
                 } => {
-                    if let Some(rty) = self.resolve_ty(ty, *ty_span) {
+                    let is_reg = *as_reg || init.is_some() || next.is_some();
+                    let base_name = match area_name {
+                        Some(a) => format!("{a}_{name}"),
+                        None => name.clone(),
+                    };
+                    let verilog_name = self.append_loop_suffix(&base_name, area_loop_depth);
+                    if is_reg {
+                        let before_len = self.signals.len();
+                        if let Some(def) = self.register_reg_decl(
+                            name,
+                            &verilog_name,
+                            ty,
+                            *ty_span,
+                            next,
+                            init,
+                            area_name.map(ToString::to_string),
+                            comments,
+                            trailing_comment,
+                            *span,
+                        ) {
+                            out.push(def);
+                        }
+                        for sig in &self.signals[before_len..] {
+                            work.local_signals.push(sig.name.clone());
+                        }
+                    } else if let Some(rty) = self.resolve_ty(ty, *ty_span) {
                         if rty.contains_clock_or_reset() {
                             self.elab.diags.push(
                                 Diagnostic::error(
@@ -1456,18 +1711,16 @@ impl<'a, 'b> ModuleLowerer<'a, 'b> {
                             );
                             continue;
                         }
-                        let base_name = match area_name {
-                            Some(a) => format!("{a}_{name}"),
-                            None => name.clone(),
-                        };
-                        let verilog_name = self.append_loop_suffix(&base_name, area_loop_depth);
+                        let width_exprs = self.collect_width_exprs(ty, true);
                         let flat_names = self.register_signal_ir(
                             name,
                             &verilog_name,
                             &rty,
                             SignalKind::Wire,
                             area_name.map(ToString::to_string),
+                            &width_exprs,
                             comments,
+                            trailing_comment,
                             *span,
                         );
                         work.local_signals.extend(flat_names);
@@ -1477,41 +1730,10 @@ impl<'a, 'b> ModuleLowerer<'a, 'b> {
                                 ty: rty,
                                 init_expr: init,
                                 comments,
+                                trailing_comment,
                                 span: *span,
                             });
                         }
-                    }
-                }
-                ModuleItem::Reg {
-                    name,
-                    ty,
-                    ty_span,
-                    next,
-                    init,
-                    comments,
-                    span,
-                } => {
-                    let base_name = match area_name {
-                        Some(a) => format!("{a}_{name}"),
-                        None => name.clone(),
-                    };
-                    let verilog_name = self.append_loop_suffix(&base_name, area_loop_depth);
-                    let before_len = self.signals.len();
-                    if let Some(def) = self.register_reg_decl(
-                        name,
-                        &verilog_name,
-                        ty,
-                        *ty_span,
-                        next,
-                        init,
-                        area_name.map(ToString::to_string),
-                        comments,
-                        *span,
-                    ) {
-                        out.push(def);
-                    }
-                    for sig in &self.signals[before_len..] {
-                        work.local_signals.push(sig.name.clone());
                     }
                 }
                 ModuleItem::For {
@@ -1554,11 +1776,17 @@ impl<'a, 'b> ModuleLowerer<'a, 'b> {
                     ty,
                     init_expr,
                     comments,
+                    trailing_comment,
                     span,
                 } => {
-                    if let Some(assign) =
-                        self.lower_wire_init_assign(&verilog_name, &ty, init_expr, comments, span)
-                    {
+                    if let Some(assign) = self.lower_wire_init_assign(
+                        &verilog_name,
+                        &ty,
+                        init_expr,
+                        comments,
+                        trailing_comment,
+                        span,
+                    ) {
                         work.entries.push(AreaEntry::WireInit(assign));
                     }
                 }
@@ -1569,6 +1797,7 @@ impl<'a, 'b> ModuleLowerer<'a, 'b> {
                     init_ir,
                     next,
                     comments,
+                    trailing_comment,
                     span,
                 } => {
                     if let Some(seq) = self.lower_reg_next_block(
@@ -1578,6 +1807,7 @@ impl<'a, 'b> ModuleLowerer<'a, 'b> {
                         init_ir,
                         next,
                         comments,
+                        trailing_comment,
                         span,
                     ) {
                         work.reg_next_blocks.push(seq);
@@ -1619,7 +1849,16 @@ impl<'a, 'b> ModuleLowerer<'a, 'b> {
                 }
                 DeferredItem::Stmt(stmt) => {
                     let mut lowered = Vec::new();
-                    self.lower_stmt(stmt, true, &mut lowered);
+                    self.lower_stmt_with_ctx(
+                        stmt,
+                        true,
+                        true,
+                        area_name,
+                        area_loop_depth,
+                        Some(&mut work.local_signals),
+                        &mut work.reg_next_blocks,
+                        &mut lowered,
+                    );
                     for s in lowered {
                         work.entries.push(AreaEntry::Stmt(s));
                     }
@@ -1631,12 +1870,14 @@ impl<'a, 'b> ModuleLowerer<'a, 'b> {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn lower_wire_init_assign(
         &mut self,
         verilog_name: &str,
         ty: &ResolvedType,
         init_expr: &Expr,
         comments: &[String],
+        trailing_comment: &Option<String>,
         span: Span,
     ) -> Option<AssignIr> {
         let Some(scalar_ty) = ty.as_scalar() else {
@@ -1659,6 +1900,7 @@ impl<'a, 'b> ModuleLowerer<'a, 'b> {
             lhs: LValueIr::Signal(verilog_name.to_string()),
             rhs,
             comments: comments.to_vec(),
+            trailing_comment: trailing_comment.clone(),
             span,
         })
     }
@@ -1672,6 +1914,7 @@ impl<'a, 'b> ModuleLowerer<'a, 'b> {
         init_ir: Option<ExprIr>,
         next: &RegNext,
         comments: &[String],
+        trailing_comment: &Option<String>,
         span: Span,
     ) -> Option<SeqBlockIr> {
         let Some(scalar_ty) = ty.as_scalar() else {
@@ -1695,6 +1938,7 @@ impl<'a, 'b> ModuleLowerer<'a, 'b> {
                     lhs: lv.clone(),
                     rhs: d_ir,
                     comments: Vec::new(),
+                    trailing_comment: trailing_comment.clone(),
                     span,
                 }]
             }
@@ -1727,6 +1971,7 @@ impl<'a, 'b> ModuleLowerer<'a, 'b> {
                         lhs: lv.clone(),
                         rhs: d_ir,
                         comments: Vec::new(),
+                        trailing_comment: trailing_comment.clone(),
                         span,
                     }],
                     else_body: Vec::new(),
@@ -1750,14 +1995,6 @@ impl<'a, 'b> ModuleLowerer<'a, 'b> {
         })
     }
 
-    fn push_top_assign(&mut self, assign: AssignIr) {
-        self.top_span = Some(match self.top_span {
-            Some(prev) => prev.merge(assign.span),
-            None => assign.span,
-        });
-        self.top_assigns.push(assign);
-    }
-
     fn is_simple_top_comb_assign(&self, lv: &LValueIr) -> bool {
         if self.is_reg_signal(lv.signal_name()) {
             return false;
@@ -1768,29 +2005,180 @@ impl<'a, 'b> ModuleLowerer<'a, 'b> {
         }
     }
 
-    fn emit_top_stmt(&mut self, stmt: StmtIr) {
-        match stmt {
-            StmtIr::Assign {
-                lhs,
-                rhs,
-                comments,
-                span,
-            } if self.is_simple_top_comb_assign(&lhs) => {
-                self.push_top_assign(AssignIr {
-                    lhs,
-                    rhs,
-                    comments,
-                    span,
-                });
+    /// Flushes the current contiguous top-level segment (Item 13 — confirmed 2B semantics):
+    /// - Simple unconditional wire assigns whose signal is NOT also written by any control/reg/dynamic
+    ///   statement remain clean `AssignIr`s (preserving `E201` for duplicate unconditional assigns).
+    /// - Control statements (`If`, `Match`, `MethodAction`), reg assigns, dynamic-index assigns, and
+    ///   default unconditional wire assigns for signals overridden by control statements are partitioned
+    ///   into connected components by written signal name and projected as individual `AreaIr`s in
+    ///   exact source order.
+    fn flush_top_segment(&mut self) {
+        self.top_segment_id += 1;
+        if self.top_entries.is_empty() {
+            return;
+        }
+        let entries = std::mem::take(&mut self.top_entries);
+        let n = entries.len();
+
+        let mut is_simple_comb = vec![false; n];
+        let mut entry_sigs: Vec<Vec<String>> = Vec::with_capacity(n);
+        let mut complex_written_sigs: HashSet<String> = HashSet::new();
+
+        for (i, entry) in entries.iter().enumerate() {
+            match entry {
+                AreaEntry::WireInit(assign) => {
+                    is_simple_comb[i] = true;
+                    entry_sigs.push(vec![assign.lhs.signal_name().to_string()]);
+                }
+                AreaEntry::Stmt(stmt) => {
+                    let simple = matches!(
+                        stmt,
+                        StmtIr::Assign { lhs, .. } if self.is_simple_top_comb_assign(lhs)
+                    );
+                    is_simple_comb[i] = simple;
+                    let mut sigs = Vec::new();
+                    collect_written_signals(std::slice::from_ref(stmt), &mut sigs);
+                    if !simple {
+                        for s in &sigs {
+                            complex_written_sigs.insert(s.clone());
+                        }
+                    }
+                    entry_sigs.push(sigs);
+                }
             }
-            other => {
-                self.flush_top_assigns();
-                let span = stmt_ir_span(&other);
+        }
+
+        // Determine which entries belong to connected-component grouping vs plain `assign`.
+        let mut is_grouped = vec![false; n];
+        for i in 0..n {
+            if !is_simple_comb[i]
+                || entry_sigs[i]
+                    .iter()
+                    .any(|s| complex_written_sigs.contains(s))
+            {
+                is_grouped[i] = true;
+            }
+        }
+
+        // Union-Find over grouped entries sharing any written signal name.
+        let mut parent: Vec<usize> = (0..n).collect();
+        fn uf_find(parent: &mut [usize], mut x: usize) -> usize {
+            while parent[x] != x {
+                parent[x] = parent[parent[x]];
+                x = parent[x];
+            }
+            x
+        }
+        fn uf_union(parent: &mut [usize], a: usize, b: usize) {
+            let ra = uf_find(parent, a);
+            let rb = uf_find(parent, b);
+            if ra != rb {
+                if ra < rb {
+                    parent[rb] = ra;
+                } else {
+                    parent[ra] = rb;
+                }
+            }
+        }
+
+        let mut sig_owner: HashMap<&str, usize> = HashMap::new();
+        for i in 0..n {
+            if !is_grouped[i] {
+                continue;
+            }
+            for sig in &entry_sigs[i] {
+                if let Some(&prev) = sig_owner.get(sig.as_str()) {
+                    uf_union(&mut parent, prev, i);
+                } else {
+                    sig_owner.insert(sig.as_str(), i);
+                }
+            }
+        }
+
+        // Group member indices by canonical root (which is always the smallest index in the component).
+        let mut comp_members: HashMap<usize, Vec<usize>> = HashMap::new();
+        for (i, &grouped) in is_grouped.iter().enumerate() {
+            if grouped {
+                let root = uf_find(&mut parent, i);
+                comp_members.entry(root).or_default().push(i);
+            }
+        }
+
+        let mut entry_slots: Vec<Option<AreaEntry>> = entries.into_iter().map(Some).collect();
+        let mut pending_assigns: Vec<AssignIr> = Vec::new();
+        let mut pending_span: Option<Span> = None;
+
+        let flush_plain = |areas: &mut Vec<AreaIr>,
+                           pending: &mut Vec<AssignIr>,
+                           pspan: &mut Option<Span>| {
+            if pending.is_empty() {
+                return;
+            }
+            areas.push(AreaIr {
+                name: None,
+                comments: Vec::new(),
+                local_signals: Vec::new(),
+                assigns: std::mem::take(pending),
+                comb_blocks: Vec::new(),
+                seq_blocks: Vec::new(),
+                span: pspan.take().unwrap_or_default(),
+            });
+        };
+
+        for i in 0..n {
+            if !is_grouped[i] {
+                let Some(entry) = entry_slots[i].take() else {
+                    continue;
+                };
+                let assign = match entry {
+                    AreaEntry::WireInit(a) => a,
+                    AreaEntry::Stmt(StmtIr::Assign {
+                        lhs,
+                        rhs,
+                        comments,
+                        trailing_comment,
+                        span,
+                    }) => AssignIr {
+                        lhs,
+                        rhs,
+                        comments,
+                        trailing_comment,
+                        span,
+                    },
+                    _ => unreachable!(),
+                };
+                pending_span = Some(match pending_span {
+                    Some(prev) => prev.merge(assign.span),
+                    None => assign.span,
+                });
+                pending_assigns.push(assign);
+            } else if let Some(members) = comp_members.remove(&i) {
+                flush_plain(&mut self.areas, &mut pending_assigns, &mut pending_span);
+                let mut comp_entries = Vec::with_capacity(members.len());
+                let mut comp_span: Option<Span> = None;
+                for idx in members {
+                    if let Some(e) = entry_slots[idx].take() {
+                        let es = match &e {
+                            AreaEntry::WireInit(a) => a.span,
+                            AreaEntry::Stmt(s) => stmt_ir_span(s),
+                        };
+                        comp_span = Some(match comp_span {
+                            Some(prev) => prev.merge(es),
+                            None => es,
+                        });
+                        comp_entries.push(e);
+                    }
+                }
                 let work = AreaWork {
-                    entries: vec![AreaEntry::Stmt(other)],
+                    entries: comp_entries,
                     ..AreaWork::default()
                 };
-                let area_ir = self.project_area(None, Vec::new(), work, span);
+                let area_ir = self.project_area(
+                    None,
+                    Vec::new(),
+                    work,
+                    comp_span.unwrap_or_default(),
+                );
                 if !area_ir.assigns.is_empty()
                     || !area_ir.comb_blocks.is_empty()
                     || !area_ir.seq_blocks.is_empty()
@@ -1799,23 +2187,8 @@ impl<'a, 'b> ModuleLowerer<'a, 'b> {
                 }
             }
         }
-    }
 
-    fn flush_top_assigns(&mut self) {
-        if self.top_assigns.is_empty() {
-            return;
-        }
-        let assigns = std::mem::take(&mut self.top_assigns);
-        let span = self.top_span.take().unwrap_or_default();
-        self.areas.push(AreaIr {
-            name: None,
-            comments: Vec::new(),
-            local_signals: Vec::new(),
-            assigns,
-            comb_blocks: Vec::new(),
-            seq_blocks: Vec::new(),
-            span,
-        });
+        flush_plain(&mut self.areas, &mut pending_assigns, &mut pending_span);
     }
 
     fn eval_gen_if_cond(&mut self, cond: &Expr) -> Option<bool> {
@@ -1874,21 +2247,50 @@ impl<'a, 'b> ModuleLowerer<'a, 'b> {
     fn lower_inst_bindings(&mut self, inst_idx: usize, bindings: &[PortBinding]) {
         for b in bindings {
             match b {
-                PortBinding::Assign { port, expr, span } => {
-                    self.lower_inst_assign_binding(inst_idx, port, expr, *span);
+                PortBinding::Assign {
+                    port,
+                    expr,
+                    comments,
+                    trailing_comment,
+                    span,
+                } => {
+                    self.lower_inst_assign_binding(
+                        inst_idx,
+                        port,
+                        expr,
+                        comments,
+                        trailing_comment,
+                        *span,
+                    );
                 }
-                PortBinding::Connect { port, target, span } => {
-                    self.lower_inst_connect_binding(inst_idx, port, target, *span);
+                PortBinding::Connect {
+                    port,
+                    target,
+                    comments,
+                    trailing_comment,
+                    span,
+                } => {
+                    self.lower_inst_connect_binding(
+                        inst_idx,
+                        port,
+                        target,
+                        comments,
+                        trailing_comment,
+                        *span,
+                    );
                 }
             }
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn lower_inst_assign_binding(
         &mut self,
         inst_idx: usize,
         port_name: &str,
         expr: &Expr,
+        comments: &[String],
+        trailing_comment: &Option<String>,
         span: Span,
     ) {
         let child_port = self.instances[inst_idx]
@@ -1932,7 +2334,16 @@ impl<'a, 'b> ModuleLowerer<'a, 'b> {
                     ..
                 }) = self.resolve_value_path(expr)
                 {
-                    self.bind_inst_flat_port_direct(inst_idx, port_name, name, true, span);
+                    self.bind_inst_flat_port_rhs(
+                        inst_idx,
+                        port_name,
+                        InstConnRhs::Signal(name),
+                        true,
+                        None,
+                        comments,
+                        trailing_comment,
+                        span,
+                    );
                 } else {
                     self.elab.diags.push(
                         Diagnostic::error(
@@ -1955,15 +2366,22 @@ impl<'a, 'b> ModuleLowerer<'a, 'b> {
                         self.elab.diags.push(
                             Diagnostic::error(
                                 "E101",
-                                format!(
-                                    "reset kind mismatch for port `{port_name}`"
-                                ),
+                                format!("reset kind mismatch for port `{port_name}`"),
                                 expr.span,
                             )
                             .with_primary_label("incompatible `Reset` polarity/sync mode"),
                         );
                     } else {
-                        self.bind_inst_flat_port_direct(inst_idx, port_name, name, true, span);
+                        self.bind_inst_flat_port_rhs(
+                            inst_idx,
+                            port_name,
+                            InstConnRhs::Signal(name),
+                            true,
+                            None,
+                            comments,
+                            trailing_comment,
+                            span,
+                        );
                     }
                 } else {
                     self.elab.diags.push(
@@ -1978,12 +2396,9 @@ impl<'a, 'b> ModuleLowerer<'a, 'b> {
             }
             ResolvedType::Scalar(child_scalar) => match child_dir {
                 FieldDir::In => {
-                    // Direct signal/port optimization: zero extra wires!
-                    if let PathOutcome::Resolved(ValueRef::Scalar {
-                        name,
-                        ty,
-                        kind,
-                    }) = self.resolve_value_path(expr)
+                    // Direct signal/port binding: zero extra wires!
+                    if let PathOutcome::Resolved(ValueRef::Scalar { name, ty, kind }) =
+                        self.resolve_value_path(expr)
                     {
                         if self.check_scalar_type_match(
                             child_scalar,
@@ -1999,18 +2414,21 @@ impl<'a, 'b> ModuleLowerer<'a, 'b> {
                                 } => self.ensure_inst_port_wire(other_inst, &flat_port, expr.span),
                                 _ => name,
                             };
-                            self.bind_inst_flat_port_direct(
+                            self.bind_inst_flat_port_rhs(
                                 inst_idx,
                                 port_name,
-                                actual_sig,
+                                InstConnRhs::Signal(actual_sig),
                                 true,
+                                None,
+                                comments,
+                                trailing_comment,
                                 span,
                             );
                         }
                         return;
                     }
 
-                    // Complex expression: create clean wire `<inst>_<port>` and emit AssignIr.
+                    // Complex expression: bind directly as `InstConnRhs::Expr` (Item 3, zero intermediate wire!).
                     if let Some(rhs) = self.lower_expr(expr, Some(child_scalar)) {
                         if self.check_scalar_type_match(
                             child_scalar,
@@ -2018,21 +2436,16 @@ impl<'a, 'b> ModuleLowerer<'a, 'b> {
                             expr.span,
                             "port binding",
                         ) {
-                            if !self.check_not_inline_bound(inst_idx, port_name, span) {
-                                return;
-                            }
-                            let wire_name = self.ensure_inst_port_wire(inst_idx, port_name, span);
-                            if let Some(fp) = self.instances[inst_idx].flat_ports.get_mut(port_name)
-                            {
-                                fp.inline_bound = true;
-                                fp.span = span;
-                            }
-                            self.push_top_assign(AssignIr {
-                                lhs: LValueIr::Signal(wire_name),
-                                rhs,
-                                comments: Vec::new(),
+                            self.bind_inst_flat_port_rhs(
+                                inst_idx,
+                                port_name,
+                                InstConnRhs::Expr(rhs),
+                                true,
+                                None,
+                                comments,
+                                trailing_comment,
                                 span,
-                            });
+                            );
                         }
                     }
                 }
@@ -2099,11 +2512,14 @@ impl<'a, 'b> ModuleLowerer<'a, 'b> {
                                 }
                                 _ => name,
                             };
-                            self.bind_inst_flat_port_direct(
+                            self.bind_inst_flat_port_rhs(
                                 inst_idx,
                                 port_name,
-                                target_sig,
+                                InstConnRhs::Signal(target_sig),
                                 true,
+                                None,
+                                comments,
+                                trailing_comment,
                                 span,
                             );
                         }
@@ -2132,9 +2548,11 @@ impl<'a, 'b> ModuleLowerer<'a, 'b> {
                             if let Some(fp) = self.instances[inst_idx].flat_ports.get_mut(port_name)
                             {
                                 fp.inline_bound = true;
+                                fp.comments = comments.to_vec();
+                                fp.trailing_comment = trailing_comment.clone();
                                 fp.span = span;
                             }
-                            self.push_top_assign(AssignIr {
+                            self.top_entries.push(AreaEntry::WireInit(AssignIr {
                                 lhs: lv,
                                 rhs: ExprIr::new(
                                     ExprIrKind::Signal(wire_name),
@@ -2142,8 +2560,9 @@ impl<'a, 'b> ModuleLowerer<'a, 'b> {
                                     span,
                                 ),
                                 comments: Vec::new(),
+                                trailing_comment: None,
                                 span,
-                            });
+                            }));
                         }
                     }
                 }
@@ -2166,12 +2585,13 @@ impl<'a, 'b> ModuleLowerer<'a, 'b> {
                             &rhs_ref,
                             true,
                             true,
-                            &[],
+                            comments,
+                            trailing_comment,
                             span,
                             &mut stmts,
                         );
                         for s in stmts {
-                            self.emit_top_stmt(s);
+                            self.top_entries.push(AreaEntry::Stmt(s));
                         }
                     }
                     PathOutcome::NotAPath => {
@@ -2191,11 +2611,14 @@ impl<'a, 'b> ModuleLowerer<'a, 'b> {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn lower_inst_connect_binding(
         &mut self,
         inst_idx: usize,
         port_name: &str,
         target: &Expr,
+        comments: &[String],
+        trailing_comment: &Option<String>,
         span: Span,
     ) {
         let child_port = self.instances[inst_idx]
@@ -2240,9 +2663,18 @@ impl<'a, 'b> ModuleLowerer<'a, 'b> {
         match self.resolve_value_path(target) {
             PathOutcome::Resolved(rhs_ref) => {
                 let mut stmts = Vec::new();
-                self.lower_connect_refs(&lhs_ref, &rhs_ref, true, true, &[], span, &mut stmts);
+                self.lower_connect_refs(
+                    &lhs_ref,
+                    &rhs_ref,
+                    true,
+                    true,
+                    comments,
+                    trailing_comment,
+                    span,
+                    &mut stmts,
+                );
                 for s in stmts {
-                    self.emit_top_stmt(s);
+                    self.top_entries.push(AreaEntry::Stmt(s));
                 }
             }
             PathOutcome::NotAPath => {
@@ -2261,7 +2693,7 @@ impl<'a, 'b> ModuleLowerer<'a, 'b> {
 
     fn check_not_inline_bound(&mut self, inst_idx: usize, flat_port: &str, span: Span) -> bool {
         if let Some(fp) = self.instances[inst_idx].flat_ports.get(flat_port) {
-            if fp.bound_signal.is_some() && fp.inline_bound {
+            if fp.bound_rhs.is_some() && fp.inline_bound {
                 let prev = fp.span;
                 let inst_name = self.instances[inst_idx].name.clone();
                 self.elab.diags.push(
@@ -2279,33 +2711,32 @@ impl<'a, 'b> ModuleLowerer<'a, 'b> {
         true
     }
 
-    fn bind_inst_flat_port_direct(
+    #[allow(clippy::too_many_arguments)]
+    fn bind_inst_flat_port_rhs(
         &mut self,
         inst_idx: usize,
         flat_port: &str,
-        signal: String,
+        rhs: InstConnRhs,
         inline: bool,
+        direct_post_segment: Option<usize>,
+        comments: &[String],
+        trailing_comment: &Option<String>,
         span: Span,
     ) {
         if !self.check_not_inline_bound(inst_idx, flat_port, span) {
             return;
         }
         if let Some(fp) = self.instances[inst_idx].flat_ports.get_mut(flat_port) {
-            fp.bound_signal = Some(signal);
+            fp.bound_rhs = Some(rhs);
             fp.inline_bound = inline;
+            fp.direct_post_segment = direct_post_segment;
+            fp.comments = comments.to_vec();
+            fp.trailing_comment = trailing_comment.clone();
             fp.span = span;
         }
     }
 
-    fn ensure_inst_port_wire(&mut self, inst_idx: usize, flat_port: &str, span: Span) -> String {
-        if let Some(existing) = self.instances[inst_idx]
-            .flat_ports
-            .get(flat_port)
-            .and_then(|fp| fp.bound_signal.clone())
-        {
-            return existing;
-        }
-
+    fn create_inst_port_wire_signal(&mut self, inst_idx: usize, flat_port: &str, span: Span) -> String {
         let inst_name = self.instances[inst_idx].name.clone();
         let wire_name = format!("{inst_name}_{flat_port}");
         let fp_ty = self.instances[inst_idx]
@@ -2321,28 +2752,100 @@ impl<'a, 'b> ModuleLowerer<'a, 'b> {
                     name: wire_name.clone(),
                     kind: SignalKind::Wire,
                     ty: scalar_ty,
+                    width_expr: None,
                     array_len: None,
+                    array_len_expr: None,
                     is_comb_reg: false,
                     area: None,
                     comments: Vec::new(),
+                    trailing_comment: None,
                     span,
                 });
             }
         }
+        wire_name
+    }
 
+    fn ensure_inst_port_wire(&mut self, inst_idx: usize, flat_port: &str, span: Span) -> String {
+        if let Some(existing) = self.instances[inst_idx]
+            .flat_ports
+            .get(flat_port)
+            .and_then(|fp| fp.bound_rhs.clone())
+        {
+            match existing {
+                InstConnRhs::Signal(s) => return s,
+                InstConnRhs::Expr(expr_ir) => {
+                    let wire_name = self.create_inst_port_wire_signal(inst_idx, flat_port, span);
+                    let prev_span = self.instances[inst_idx].flat_ports[flat_port].span;
+                    if let Some(fp) = self.instances[inst_idx].flat_ports.get_mut(flat_port) {
+                        fp.bound_rhs = Some(InstConnRhs::Signal(wire_name.clone()));
+                        fp.direct_post_segment = None;
+                    }
+                    self.top_entries.push(AreaEntry::WireInit(AssignIr {
+                        lhs: LValueIr::Signal(wire_name.clone()),
+                        rhs: expr_ir,
+                        comments: Vec::new(),
+                        trailing_comment: None,
+                        span: prev_span,
+                    }));
+                    return wire_name;
+                }
+            }
+        }
+
+        let wire_name = self.create_inst_port_wire_signal(inst_idx, flat_port, span);
         if let Some(fp) = self.instances[inst_idx].flat_ports.get_mut(flat_port) {
-            fp.bound_signal = Some(wire_name.clone());
+            fp.bound_rhs = Some(InstConnRhs::Signal(wire_name.clone()));
             fp.span = span;
         }
         wire_name
     }
 
+    /// Demotes a post-instantiation direct-bound `In` port back to a wire + `StmtIr::Assign`
+    /// inside `top_entries` when a conditional override follows in the same top-level segment.
+    fn demote_direct_post_inst_port(&mut self, inst_idx: usize, flat_port: &str, span: Span) -> String {
+        let prev_info = self.instances[inst_idx].flat_ports.get(flat_port).map(|fp| {
+            (
+                fp.bound_rhs.clone(),
+                fp.ty.clone(),
+                fp.comments.clone(),
+                fp.trailing_comment.clone(),
+                fp.span,
+            )
+        });
+        let wire_name = self.create_inst_port_wire_signal(inst_idx, flat_port, span);
+        if let Some(fp) = self.instances[inst_idx].flat_ports.get_mut(flat_port) {
+            fp.bound_rhs = Some(InstConnRhs::Signal(wire_name.clone()));
+            fp.direct_post_segment = None;
+            fp.comments.clear();
+            fp.trailing_comment = None;
+        }
+        if let Some((Some(prev_rhs), FlatPortType::Scalar(scalar_ty), comments, trailing_comment, prev_span)) =
+            prev_info
+        {
+            let rhs_ir = match prev_rhs {
+                InstConnRhs::Signal(s) => ExprIr::new(ExprIrKind::Signal(s), scalar_ty, prev_span),
+                InstConnRhs::Expr(e) => e,
+            };
+            self.top_entries.push(AreaEntry::Stmt(StmtIr::Assign {
+                lhs: LValueIr::Signal(wire_name.clone()),
+                rhs: rhs_ir,
+                comments,
+                trailing_comment,
+                span: prev_span,
+            }));
+        }
+        wire_name
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn lower_connect_stmt(
         &mut self,
         lhs: &Expr,
         rhs: &Expr,
         is_unconditional: bool,
         comments: &[String],
+        trailing_comment: &Option<String>,
         span: Span,
         out_stmts: &mut Vec<StmtIr>,
     ) {
@@ -2383,6 +2886,7 @@ impl<'a, 'b> ModuleLowerer<'a, 'b> {
             is_unconditional,
             false,
             comments,
+            trailing_comment,
             span,
             out_stmts,
         );
@@ -2396,6 +2900,7 @@ impl<'a, 'b> ModuleLowerer<'a, 'b> {
         is_unconditional: bool,
         is_inline_inst_binding: bool,
         comments: &[String],
+        trailing_comment: &Option<String>,
         span: Span,
         out_stmts: &mut Vec<StmtIr>,
     ) {
@@ -2446,6 +2951,7 @@ impl<'a, 'b> ModuleLowerer<'a, 'b> {
         }
 
         let mut attached_comments = comments.to_vec();
+        let mut attached_trailing = trailing_comment.clone();
         for (l, r) in lhs_leaves.into_iter().zip(rhs_leaves.into_iter()) {
             if !self.check_inst_out_not_reg(&l.endpoint, &r.endpoint, span)
                 || !self.check_inst_out_not_reg(&r.endpoint, &l.endpoint, span)
@@ -2478,13 +2984,18 @@ impl<'a, 'b> ModuleLowerer<'a, 'b> {
                     if self.instances[*inst_idx]
                         .flat_ports
                         .get(flat_port)
-                        .is_some_and(|fp| fp.bound_signal.is_none())
+                        .is_some_and(|fp| fp.bound_rhs.is_none())
                     {
-                        self.bind_inst_flat_port_direct(
+                        let c = std::mem::take(&mut attached_comments);
+                        let tc = attached_trailing.take();
+                        self.bind_inst_flat_port_rhs(
                             *inst_idx,
                             flat_port,
-                            target_sig.clone(),
+                            InstConnRhs::Signal(target_sig.clone()),
                             is_inline_inst_binding,
+                            None,
+                            &c,
+                            &tc,
                             span,
                         );
                         continue;
@@ -2501,13 +3012,18 @@ impl<'a, 'b> ModuleLowerer<'a, 'b> {
                     if self.instances[*inst_idx]
                         .flat_ports
                         .get(flat_port)
-                        .is_some_and(|fp| fp.bound_signal.is_none())
+                        .is_some_and(|fp| fp.bound_rhs.is_none())
                     {
-                        self.bind_inst_flat_port_direct(
+                        let c = std::mem::take(&mut attached_comments);
+                        let tc = attached_trailing.take();
+                        self.bind_inst_flat_port_rhs(
                             *inst_idx,
                             flat_port,
-                            target_sig.clone(),
+                            InstConnRhs::Signal(target_sig.clone()),
                             false,
+                            None,
+                            &c,
+                            &tc,
                             span,
                         );
                         continue;
@@ -2528,20 +3044,33 @@ impl<'a, 'b> ModuleLowerer<'a, 'b> {
                     let b1 = self.instances[*i1]
                         .flat_ports
                         .get(p1)
-                        .and_then(|fp| fp.bound_signal.clone());
+                        .and_then(|fp| fp.bound_rhs.as_ref());
                     let b2 = self.instances[*i2]
                         .flat_ports
                         .get(p2)
-                        .and_then(|fp| fp.bound_signal.clone());
+                        .and_then(|fp| fp.bound_rhs.as_ref());
                     if b1.is_none() && b2.is_none() {
+                        let c = std::mem::take(&mut attached_comments);
+                        let tc = attached_trailing.take();
                         let shared = self.ensure_inst_port_wire(*i1, p1, span);
-                        if is_inline_inst_binding {
-                            if let Some(fp) = self.instances[*i1].flat_ports.get_mut(p1) {
+                        if let Some(fp) = self.instances[*i1].flat_ports.get_mut(p1) {
+                            if is_inline_inst_binding {
                                 fp.inline_bound = true;
-                                fp.span = span;
                             }
+                            fp.comments = c;
+                            fp.trailing_comment = tc;
+                            fp.span = span;
                         }
-                        self.bind_inst_flat_port_direct(*i2, p2, shared, false, span);
+                        self.bind_inst_flat_port_rhs(
+                            *i2,
+                            p2,
+                            InstConnRhs::Signal(shared),
+                            false,
+                            None,
+                            &[],
+                            &None,
+                            span,
+                        );
                         continue;
                     }
                 }
@@ -2562,10 +3091,6 @@ impl<'a, 'b> ModuleLowerer<'a, 'b> {
                 continue;
             };
 
-            // Determine driver (source) vs driven (sink) in module-local terms:
-            // Fixed-dir leaves have `dir == Out` => sink (must be driven), `dir == In` => source (drives).
-            // Internal wire leaves: if paired with a fixed-dir leaf, follow the fixed-dir leaf;
-            // if both are internal wires, `lhs` acts as master (`Out` fields drive `rhs`, `In` fields are driven by `rhs`).
             let lhs_is_sink = if l.has_fixed_dir {
                 l.dir == FieldDir::Out
             } else if r.has_fixed_dir {
@@ -2580,7 +3105,7 @@ impl<'a, 'b> ModuleLowerer<'a, 'b> {
                 (r.endpoint, l.endpoint)
             };
 
-            // Critical #2: validate clock domain when `<>` drives a register sink.
+            // Validate clock domain when `<>` drives a register sink.
             if let LeafEndpoint::Signal(sig) | LeafEndpoint::ArrayElem { signal: sig, .. } =
                 &sink_ep
             {
@@ -2591,7 +3116,7 @@ impl<'a, 'b> ModuleLowerer<'a, 'b> {
                 }
             }
 
-            // Important #5: check peer `InstPort` sink for duplicate inline binding.
+            // Check peer `InstPort` sink for duplicate inline binding.
             if !(is_inline_inst_binding && lhs_is_sink) {
                 if let LeafEndpoint::InstPort {
                     inst_idx,
@@ -2622,10 +3147,12 @@ impl<'a, 'b> ModuleLowerer<'a, 'b> {
             let sink_lv = self.endpoint_to_lvalue(sink_ep, span);
             let src_expr = self.endpoint_to_expr(src_ep, scalar_ty, span);
             let stmt_comments = std::mem::take(&mut attached_comments);
+            let stmt_trailing = attached_trailing.take();
             out_stmts.push(StmtIr::Assign {
                 lhs: sink_lv,
                 rhs: src_expr,
                 comments: stmt_comments,
+                trailing_comment: stmt_trailing,
                 span,
             });
         }
@@ -2728,11 +3255,13 @@ impl<'a, 'b> ModuleLowerer<'a, 'b> {
                 let mut connections = Vec::new();
                 for pname in &inst.port_order {
                     if let Some(fp) = inst.flat_ports.get(pname) {
-                        if let Some(sig) = &fp.bound_signal {
+                        if let Some(rhs) = &fp.bound_rhs {
                             connections.push(InstPortConn {
                                 port_name: pname.clone(),
                                 dir: fp.dir,
-                                signal: sig.clone(),
+                                rhs: rhs.clone(),
+                                comments: fp.comments.clone(),
+                                trailing_comment: fp.trailing_comment.clone(),
                                 span: fp.span,
                             });
                         }
@@ -2741,8 +3270,11 @@ impl<'a, 'b> ModuleLowerer<'a, 'b> {
                 InstIr {
                     name: inst.name.clone(),
                     module_name: inst.module_name.clone(),
+                    param_args: Vec::new(),
                     connections,
+                    trailing_body_comments: inst.trailing_body_comments.clone(),
                     comments: inst.comments.clone(),
+                    trailing_comment: inst.trailing_comment.clone(),
                     span: inst.span,
                 }
             })
@@ -2794,6 +3326,45 @@ impl<'a, 'b> ModuleLowerer<'a, 'b> {
                 }
             }
             ExprKind::Field { base, field } => {
+                // Item 11: External access to named `area` variables via `area_name.sig`.
+                if let ExprKind::Ident(area_name) = &base.kind {
+                    if !self.is_active_loop_var(area_name)
+                        && self.lookup_symbol(area_name).is_none()
+                        && self.const_env.get(area_name).is_none()
+                        && self.area_exports.contains_key(area_name)
+                    {
+                        if let Some(export) = self
+                            .area_exports
+                            .get(area_name)
+                            .and_then(|m| m.get(field))
+                            .cloned()
+                        {
+                            let rk = if export.is_reg {
+                                RefKind::Reg {
+                                    domain: export.domain.unwrap_or_default(),
+                                }
+                            } else {
+                                RefKind::Wire
+                            };
+                            return PathOutcome::Resolved(make_value_ref(
+                                export.verilog_prefix,
+                                export.ty,
+                                CompositeSource::Signal(rk),
+                            ));
+                        } else {
+                            self.elab.diags.push(
+                                Diagnostic::error(
+                                    "E101",
+                                    format!("area `{area_name}` has no signal `{field}`"),
+                                    expr.span,
+                                )
+                                .with_primary_label("unknown area signal"),
+                            );
+                            return PathOutcome::Error;
+                        }
+                    }
+                }
+
                 let base_ref = match self.resolve_value_path(base) {
                     PathOutcome::Resolved(r) => r,
                     other => return other,
@@ -3351,7 +3922,24 @@ impl<'a, 'b> ModuleLowerer<'a, 'b> {
     ) -> Option<ExprIr> {
         let val = eval_const_expr(expr, &self.const_env, self.elab.diags)?;
         match val {
-            ConstVal::Int(v) => self.lower_unsized_i128(v, expected, expr.span),
+            ConstVal::Int(v) => {
+                let lit_ir = self.lower_unsized_i128(v, expected, expr.span)?;
+                if self.emit_param_refs && expr_uses_any_key(expr, &self.param_subst) {
+                    if let Some(param_expr_str) =
+                        format_verilog_param_expr(expr, &self.param_subst, &self.const_env)
+                    {
+                        return Some(ExprIr::new(
+                            ExprIrKind::ParamRef {
+                                name: param_expr_str,
+                                value: v,
+                            },
+                            lit_ir.ty,
+                            expr.span,
+                        ));
+                    }
+                }
+                Some(lit_ir)
+            }
             ConstVal::Bool(b) => Some(ExprIr::new(
                 ExprIrKind::BoolLit(b),
                 ScalarType::Bool,
@@ -3688,7 +4276,8 @@ impl<'a, 'b> ModuleLowerer<'a, 'b> {
     ) -> Option<ExprIr> {
         match op {
             BinaryOp::Add | BinaryOp::Sub => {
-                let (l, r) = self.lower_peer_pair(lhs, rhs, expected)?;
+                let op_expected = expected.and_then(shrink_arith_by_1);
+                let (l, r) = self.lower_peer_pair(lhs, rhs, op_expected.as_ref())?;
                 match (&l.ty, &r.ty) {
                     (ScalarType::UInt(w1), ScalarType::UInt(w2))
                     | (ScalarType::SInt(w1), ScalarType::SInt(w2)) => {
@@ -3708,16 +4297,33 @@ impl<'a, 'b> ModuleLowerer<'a, 'b> {
                             );
                             return None;
                         }
-                        let ty = l.ty.clone();
-                        Some(ExprIr::new(
-                            ExprIrKind::Binary {
-                                op,
+                        let Some(ext_w) = w1.checked_add(1) else {
+                            self.elab.diags.push(
+                                Diagnostic::error(
+                                    "E102",
+                                    format!(
+                                        "`{}` result width overflows maximum width",
+                                        binop_str(op)
+                                    ),
+                                    span,
+                                )
+                                .with_primary_label("width overflow"),
+                            );
+                            return None;
+                        };
+                        let res_ty = rewidth_scalar(&l.ty, ext_w);
+                        let kind = if op == BinaryOp::Add {
+                            ExprIrKind::AddExt {
                                 lhs: Box::new(l),
                                 rhs: Box::new(r),
-                            },
-                            ty,
-                            span,
-                        ))
+                            }
+                        } else {
+                            ExprIrKind::SubExt {
+                                lhs: Box::new(l),
+                                rhs: Box::new(r),
+                            }
+                        };
+                        Some(ExprIr::new(kind, res_ty, span))
                     }
                     _ => {
                         self.elab.diags.push(
@@ -4326,110 +4932,6 @@ impl<'a, 'b> ModuleLowerer<'a, 'b> {
                     Some(ExprIr::new(base_ir.kind, ScalarType::Bool, span))
                 }
             }
-            "zext" => {
-                if args.len() != 1 {
-                    self.emit_method_arg_err(method, 1, args.len(), span);
-                    return None;
-                }
-                let is_uint = match base_ir.ty {
-                    ScalarType::Bits(_) => false,
-                    ScalarType::UInt(_) => true,
-                    _ => {
-                        self.elab.diags.push(
-                            Diagnostic::error(
-                                "E106",
-                                format!(
-                                    "`.zext()` requires `Bits` or `UInt` operand, found `{}`",
-                                    base_ir.ty
-                                ),
-                                span,
-                            )
-                            .with_primary_label("use `.sext()` for `SInt`"),
-                        );
-                        return None;
-                    }
-                };
-                let target = self.eval_method_width_arg(&args[0], "zext")?;
-                if target < w {
-                    self.elab.diags.push(
-                        Diagnostic::error(
-                            "E106",
-                            format!(
-                                "`.zext({target})` target width must be >= source width {w}"
-                            ),
-                            span,
-                        )
-                        .with_primary_label("cannot narrow with `.zext()`"),
-                    );
-                    return None;
-                }
-                let res_ty = if is_uint {
-                    ScalarType::UInt(target)
-                } else {
-                    ScalarType::Bits(target)
-                };
-                if target == w {
-                    Some(base_ir)
-                } else {
-                    Some(ExprIr::new(
-                        ExprIrKind::Cast {
-                            expr: Box::new(base_ir),
-                            kind: CastKind::Zext {
-                                from: w,
-                                to: target,
-                            },
-                        },
-                        res_ty,
-                        span,
-                    ))
-                }
-            }
-            "sext" => {
-                if args.len() != 1 {
-                    self.emit_method_arg_err(method, 1, args.len(), span);
-                    return None;
-                }
-                if !matches!(base_ir.ty, ScalarType::SInt(_)) {
-                    self.elab.diags.push(
-                        Diagnostic::error(
-                            "E106",
-                            format!("`.sext()` requires `SInt` operand, found `{}`", base_ir.ty),
-                            span,
-                        )
-                        .with_primary_label("use `.zext()` for `Bits`/`UInt`"),
-                    );
-                    return None;
-                }
-                let target = self.eval_method_width_arg(&args[0], "sext")?;
-                if target < w {
-                    self.elab.diags.push(
-                        Diagnostic::error(
-                            "E106",
-                            format!(
-                                "`.sext({target})` target width must be >= source width {w}"
-                            ),
-                            span,
-                        )
-                        .with_primary_label("cannot narrow with `.sext()`"),
-                    );
-                    return None;
-                }
-                if target == w {
-                    Some(base_ir)
-                } else {
-                    Some(ExprIr::new(
-                        ExprIrKind::Cast {
-                            expr: Box::new(base_ir),
-                            kind: CastKind::Sext {
-                                from: w,
-                                to: target,
-                            },
-                        },
-                        ScalarType::SInt(target),
-                        span,
-                    ))
-                }
-            }
             "trunc" => {
                 if args.len() != 1 {
                     self.emit_method_arg_err(method, 1, args.len(), span);
@@ -4465,6 +4967,16 @@ impl<'a, 'b> ModuleLowerer<'a, 'b> {
                         .with_primary_label("invalid truncation width"),
                     );
                     return None;
+                }
+                if self.emit_param_refs && expr_uses_any_key(&args[0], &self.param_subst) {
+                    let is_carry_drop = matches!(
+                        &base_ir.kind,
+                        ExprIrKind::AddExt { lhs, rhs } | ExprIrKind::SubExt { lhs, rhs }
+                            if lhs.ty.width() == target && rhs.ty.width() == target
+                    );
+                    if !is_carry_drop {
+                        self.used_non_generic_param_cast = true;
+                    }
                 }
                 let res_ty = rewidth_scalar(&base_ir.ty, target);
                 if target == w {
@@ -4521,7 +5033,10 @@ impl<'a, 'b> ModuleLowerer<'a, 'b> {
                     Some(ExprIr::new(
                         ExprIrKind::Cast {
                             expr: Box::new(base_ir),
-                            kind: CastKind::Trunc { to: target },
+                            kind: CastKind::ResizeLow {
+                                from: w,
+                                to: target,
+                            },
                         },
                         res_ty,
                         span,
@@ -4548,7 +5063,7 @@ impl<'a, 'b> ModuleLowerer<'a, 'b> {
                     ))
                 }
             }
-            "add_ext" | "sub_ext" => {
+            "round" => {
                 if args.len() != 1 {
                     self.emit_method_arg_err(method, 1, args.len(), span);
                     return None;
@@ -4558,7 +5073,7 @@ impl<'a, 'b> ModuleLowerer<'a, 'b> {
                         Diagnostic::error(
                             "E106",
                             format!(
-                                "`.{method}()` requires `UInt` or `SInt`, found `{}`",
+                                "`.round()` requires `UInt` or `SInt`, found `{}`",
                                 base_ir.ty
                             ),
                             span,
@@ -4567,39 +5082,86 @@ impl<'a, 'b> ModuleLowerer<'a, 'b> {
                     );
                     return None;
                 }
-                let rhs_ir = self.lower_expr(&args[0], Some(&base_ir.ty))?;
-                if !self.check_scalar_type_match(
-                    &base_ir.ty,
-                    &rhs_ir.ty,
-                    span,
-                    &format!("`.{method}()`"),
-                ) {
-                    return None;
-                }
-                let Some(ext_w) = w.checked_add(1) else {
+                let target = self.eval_method_width_arg(&args[0], "round")?;
+                if target == 0 || target > w {
                     self.elab.diags.push(
                         Diagnostic::error(
-                            "E102",
-                            format!("`.{method}()` result width overflows maximum width"),
+                            "E106",
+                            format!(
+                                "`.round({target})` target width must be in 1..={w}"
+                            ),
                             span,
                         )
-                        .with_primary_label("width overflow"),
+                        .with_primary_label("invalid rounding width"),
                     );
                     return None;
-                };
-                let res_ty = rewidth_scalar(&base_ir.ty, ext_w);
-                let kind = if method == "add_ext" {
-                    ExprIrKind::AddExt {
-                        lhs: Box::new(base_ir),
-                        rhs: Box::new(rhs_ir),
-                    }
+                }
+                let res_ty = rewidth_scalar(&base_ir.ty, target);
+                if target == w {
+                    Some(base_ir)
                 } else {
-                    ExprIrKind::SubExt {
-                        lhs: Box::new(base_ir),
-                        rhs: Box::new(rhs_ir),
-                    }
-                };
-                Some(ExprIr::new(kind, res_ty, span))
+                    Some(ExprIr::new(
+                        ExprIrKind::Cast {
+                            expr: Box::new(base_ir),
+                            kind: CastKind::Round {
+                                from: w,
+                                to: target,
+                            },
+                        },
+                        res_ty,
+                        span,
+                    ))
+                }
+            }
+            "sat" => {
+                if args.len() != 1 {
+                    self.emit_method_arg_err(method, 1, args.len(), span);
+                    return None;
+                }
+                if !base_ir.ty.is_arithmetic() {
+                    self.elab.diags.push(
+                        Diagnostic::error(
+                            "E106",
+                            format!(
+                                "`.sat()` requires `UInt` or `SInt`, found `{}`",
+                                base_ir.ty
+                            ),
+                            span,
+                        )
+                        .with_primary_label("expected `UInt` or `SInt`"),
+                    );
+                    return None;
+                }
+                let target = self.eval_method_width_arg(&args[0], "sat")?;
+                if target == 0 || target > w {
+                    self.elab.diags.push(
+                        Diagnostic::error(
+                            "E106",
+                            format!(
+                                "`.sat({target})` target width must be in 1..={w}"
+                            ),
+                            span,
+                        )
+                        .with_primary_label("invalid saturation width"),
+                    );
+                    return None;
+                }
+                let res_ty = rewidth_scalar(&base_ir.ty, target);
+                if target == w {
+                    Some(base_ir)
+                } else {
+                    Some(ExprIr::new(
+                        ExprIrKind::Cast {
+                            expr: Box::new(base_ir),
+                            kind: CastKind::Sat {
+                                from: w,
+                                to: target,
+                            },
+                        },
+                        res_ty,
+                        span,
+                    ))
+                }
             }
             _ => {
                 self.elab.diags.push(
@@ -4907,7 +5469,18 @@ impl<'a, 'b> ModuleLowerer<'a, 'b> {
                         inst_idx,
                         flat_port,
                         ..
-                    } => self.ensure_inst_port_wire(inst_idx, &flat_port, span),
+                    } => {
+                        let is_same_seg_post = self.instances[inst_idx]
+                            .flat_ports
+                            .get(&flat_port)
+                            .and_then(|fp| fp.direct_post_segment)
+                            .is_some_and(|seg| seg == self.top_segment_id);
+                        if is_same_seg_post {
+                            self.demote_direct_post_inst_port(inst_idx, &flat_port, span)
+                        } else {
+                            self.ensure_inst_port_wire(inst_idx, &flat_port, span)
+                        }
+                    }
                     _ => name,
                 };
                 Some((LValueIr::Signal(sig), ty, is_reg))
@@ -4948,25 +5521,41 @@ impl<'a, 'b> ModuleLowerer<'a, 'b> {
                 child_dir,
             } => match child_dir {
                 FieldDir::In => {
-                    if self.instances[*inst_idx]
-                        .flat_ports
-                        .get(flat_port)
-                        .is_some_and(|fp| fp.inline_bound)
-                    {
-                        let prev = self.instances[*inst_idx].flat_ports[flat_port].span;
-                        self.elab.diags.push(
-                            Diagnostic::error(
-                                "E201",
-                                format!(
-                                    "submodule port `{}.{flat_port}` was already bound inline",
-                                    self.instances[*inst_idx].name
-                                ),
-                                span,
-                            )
-                            .with_primary_label("second driver here")
-                            .with_secondary_label(prev, "inline binding here"),
-                        );
-                        return None;
+                    if let Some(fp) = self.instances[*inst_idx].flat_ports.get(flat_port) {
+                        if fp.inline_bound {
+                            let prev = fp.span;
+                            self.elab.diags.push(
+                                Diagnostic::error(
+                                    "E201",
+                                    format!(
+                                        "submodule port `{}.{flat_port}` was already bound inline",
+                                        self.instances[*inst_idx].name
+                                    ),
+                                    span,
+                                )
+                                .with_primary_label("second driver here")
+                                .with_secondary_label(prev, "inline binding here"),
+                            );
+                            return None;
+                        }
+                        if let Some(seg) = fp.direct_post_segment {
+                            if seg != self.top_segment_id {
+                                let prev = fp.span;
+                                self.elab.diags.push(
+                                    Diagnostic::error(
+                                        "E201",
+                                        format!(
+                                            "submodule port `{}.{flat_port}` was already driven",
+                                            self.instances[*inst_idx].name
+                                        ),
+                                        span,
+                                    )
+                                    .with_primary_label("second driver here")
+                                    .with_secondary_label(prev, "first driver here"),
+                                );
+                                return None;
+                            }
+                        }
                     }
                     Some(false)
                 }
@@ -5029,25 +5618,84 @@ impl<'a, 'b> ModuleLowerer<'a, 'b> {
         true
     }
 
-    fn lower_stmts(
+    #[allow(clippy::too_many_arguments)]
+    fn lower_stmts_with_ctx(
         &mut self,
         stmts: &[Stmt],
         is_unconditional: bool,
+        allow_infer: bool,
+        area_name: Option<&str>,
+        area_loop_depth: usize,
+        mut local_signals: Option<&mut Vec<String>>,
+        inferred_seqs: &mut Vec<SeqBlockIr>,
         out: &mut Vec<StmtIr>,
     ) {
         for s in stmts {
-            self.lower_stmt(s, is_unconditional, out);
+            self.lower_stmt_with_ctx(
+                s,
+                is_unconditional,
+                allow_infer,
+                area_name,
+                area_loop_depth,
+                local_signals.as_deref_mut(),
+                inferred_seqs,
+                out,
+            );
         }
     }
 
-    fn lower_stmt(&mut self, stmt: &Stmt, is_unconditional: bool, out: &mut Vec<StmtIr>) {
+    #[allow(clippy::too_many_arguments)]
+    fn lower_stmt_with_ctx(
+        &mut self,
+        stmt: &Stmt,
+        is_unconditional: bool,
+        allow_infer: bool,
+        area_name: Option<&str>,
+        area_loop_depth: usize,
+        local_signals: Option<&mut Vec<String>>,
+        inferred_seqs: &mut Vec<SeqBlockIr>,
+        out: &mut Vec<StmtIr>,
+    ) {
         match stmt {
             Stmt::Assign {
                 lhs,
                 rhs,
                 comments,
+                trailing_comment,
                 span,
             } => {
+                // Item 8: Type-inferred signal declarations at module top-level or `area` top-level.
+                if allow_infer {
+                    if let ExprKind::Ident(name) = &lhs.kind {
+                        if self.lookup_symbol(name).is_none()
+                            && !self.is_active_loop_var(name)
+                            && self.const_env.get(name).is_none()
+                        {
+                            self.lower_inferred_signal_assign(
+                                name,
+                                rhs,
+                                area_name,
+                                area_loop_depth,
+                                local_signals,
+                                inferred_seqs,
+                                comments,
+                                trailing_comment,
+                                *span,
+                                out,
+                            );
+                            return;
+                        }
+                    }
+                }
+
+                // Item 3: Direct post-instantiation top-level unconditional `u_inst.port = expr;`.
+                if is_unconditional
+                    && area_name.is_none()
+                    && self.try_direct_post_inst_assign(lhs, rhs, comments, trailing_comment, *span)
+                {
+                    return;
+                }
+
                 let Some((lv, lv_ty, _)) = self.lower_lvalue(lhs) else {
                     return;
                 };
@@ -5059,6 +5707,7 @@ impl<'a, 'b> ModuleLowerer<'a, 'b> {
                         lhs: lv,
                         rhs: rhs_ir,
                         comments: comments.clone(),
+                        trailing_comment: trailing_comment.clone(),
                         span: *span,
                     });
                 }
@@ -5067,9 +5716,26 @@ impl<'a, 'b> ModuleLowerer<'a, 'b> {
                 lhs,
                 rhs,
                 comments,
+                trailing_comment,
                 span,
             } => {
-                self.lower_connect_stmt(lhs, rhs, is_unconditional, comments, *span, out);
+                self.lower_connect_stmt(
+                    lhs,
+                    rhs,
+                    is_unconditional,
+                    comments,
+                    trailing_comment,
+                    *span,
+                    out,
+                );
+            }
+            Stmt::MethodAction {
+                expr,
+                comments,
+                trailing_comment,
+                span,
+            } => {
+                self.lower_method_action_stmt(expr, comments, trailing_comment, *span, out);
             }
             Stmt::If {
                 cond,
@@ -5094,9 +5760,27 @@ impl<'a, 'b> ModuleLowerer<'a, 'b> {
                     return;
                 }
                 let mut then_ir = Vec::new();
-                self.lower_stmts(then_body, false, &mut then_ir);
+                self.lower_stmts_with_ctx(
+                    then_body,
+                    false,
+                    false,
+                    area_name,
+                    area_loop_depth,
+                    None,
+                    inferred_seqs,
+                    &mut then_ir,
+                );
                 let mut else_ir = Vec::new();
-                self.lower_stmts(else_body, false, &mut else_ir);
+                self.lower_stmts_with_ctx(
+                    else_body,
+                    false,
+                    false,
+                    area_name,
+                    area_loop_depth,
+                    None,
+                    inferred_seqs,
+                    &mut else_ir,
+                );
                 out.push(StmtIr::If {
                     cond: cond_ir,
                     then_body: then_ir,
@@ -5117,7 +5801,13 @@ impl<'a, 'b> ModuleLowerer<'a, 'b> {
                 };
                 let mut arms_ir = Vec::with_capacity(arms.len());
                 for arm in arms {
-                    if let Some(a) = self.lower_match_arm(arm, &scrut_ir.ty) {
+                    if let Some(a) = self.lower_match_arm(
+                        arm,
+                        &scrut_ir.ty,
+                        area_name,
+                        area_loop_depth,
+                        inferred_seqs,
+                    ) {
                         arms_ir.push(a);
                     }
                 }
@@ -5141,9 +5831,19 @@ impl<'a, 'b> ModuleLowerer<'a, 'b> {
                 };
                 let end_excl = if *inclusive { e.saturating_add(1) } else { e };
                 let mut i = s;
+                let mut local_signals = local_signals;
                 while i < end_excl {
                     self.push_loop_var(var, i);
-                    self.lower_stmts(body, is_unconditional, out);
+                    self.lower_stmts_with_ctx(
+                        body,
+                        is_unconditional,
+                        allow_infer,
+                        area_name,
+                        area_loop_depth,
+                        local_signals.as_deref_mut(),
+                        inferred_seqs,
+                        out,
+                    );
                     self.pop_loop_var(var);
                     i += 1;
                 }
@@ -5156,9 +5856,548 @@ impl<'a, 'b> ModuleLowerer<'a, 'b> {
             } => {
                 if let Some(taken) = self.eval_gen_if_cond(cond) {
                     let branch = if taken { then_body } else { else_body };
-                    self.lower_stmts(branch, is_unconditional, out);
+                    self.lower_stmts_with_ctx(
+                        branch,
+                        is_unconditional,
+                        allow_infer,
+                        area_name,
+                        area_loop_depth,
+                        local_signals,
+                        inferred_seqs,
+                        out,
+                    );
                 }
             }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn lower_inferred_signal_assign(
+        &mut self,
+        name: &str,
+        rhs: &Expr,
+        area_name: Option<&str>,
+        area_loop_depth: usize,
+        local_signals: Option<&mut Vec<String>>,
+        inferred_seqs: &mut Vec<SeqBlockIr>,
+        comments: &[String],
+        trailing_comment: &Option<String>,
+        span: Span,
+        out: &mut Vec<StmtIr>,
+    ) {
+        let verilog_name = match area_name {
+            Some(a) => self.append_loop_suffix(&format!("{a}_{name}"), area_loop_depth),
+            None => self.append_loop_suffix(name, 0),
+        };
+
+        // Check `name = expr.asReg();`
+        if let ExprKind::MethodCall { base, method, args } = &rhs.kind {
+            if method == "asReg" {
+                if !args.is_empty() {
+                    self.emit_method_arg_err("asReg", 0, args.len(), rhs.span);
+                    return;
+                }
+                let Some(base_ir) = self.lower_expr(base, None) else {
+                    return;
+                };
+                let Some(dom_name) = self.current_domain.clone() else {
+                    let msg = if self.domains.is_empty() {
+                        format!(
+                            "cannot declare reg `{name}` via `.asReg()`: module has no `domain` declaration"
+                        )
+                    } else {
+                        format!(
+                            "reg `{name}` in multi-domain module must be declared inside `on <domain> {{ ... }}`"
+                        )
+                    };
+                    self.elab.diags.push(
+                        Diagnostic::error("E602", msg, span)
+                            .with_primary_label("missing active clock domain"),
+                    );
+                    return;
+                };
+                let width_expr = self.infer_expr_width_expr(&base_ir);
+                let rty = ResolvedType::Scalar(base_ir.ty.clone());
+                let flat_names = self.register_signal_ir(
+                    name,
+                    &verilog_name,
+                    &rty,
+                    SignalKind::Reg {
+                        domain: dom_name.clone(),
+                        init: None,
+                    },
+                    area_name.map(ToString::to_string),
+                    &[width_expr],
+                    comments,
+                    trailing_comment,
+                    span,
+                );
+                if let Some(ls) = local_signals {
+                    ls.extend(flat_names);
+                }
+                inferred_seqs.push(SeqBlockIr {
+                    domain: dom_name,
+                    has_reset: false,
+                    resets: Vec::new(),
+                    stmts: vec![StmtIr::Assign {
+                        lhs: LValueIr::Signal(verilog_name),
+                        rhs: base_ir,
+                        comments: Vec::new(),
+                        trailing_comment: trailing_comment.clone(),
+                        span,
+                    }],
+                    comments: comments.to_vec(),
+                    span,
+                });
+                return;
+            }
+        }
+
+        // Plain type-inferred wire: `name = rhs;`
+        let Some(rhs_ir) = self.lower_expr(rhs, None) else {
+            return;
+        };
+        let width_expr = self.infer_expr_width_expr(&rhs_ir);
+        let rty = ResolvedType::Scalar(rhs_ir.ty.clone());
+        let flat_names = self.register_signal_ir(
+            name,
+            &verilog_name,
+            &rty,
+            SignalKind::Wire,
+            area_name.map(ToString::to_string),
+            &[width_expr],
+            comments,
+            trailing_comment,
+            span,
+        );
+        if let Some(ls) = local_signals {
+            ls.extend(flat_names);
+        }
+        out.push(StmtIr::Assign {
+            lhs: LValueIr::Signal(verilog_name),
+            rhs: rhs_ir,
+            comments: comments.to_vec(),
+            trailing_comment: trailing_comment.clone(),
+            span,
+        });
+    }
+
+    /// Handles post-instantiation top-level unconditional `u_inst.port = expr;` directly on
+    /// `InstPortConn` without emitting an intermediate wire or `assign` (Item 3).
+    /// Returns `true` if `lhs` was a direct `InstPort` `In` target and was handled.
+    fn try_direct_post_inst_assign(
+        &mut self,
+        lhs: &Expr,
+        rhs: &Expr,
+        comments: &[String],
+        trailing_comment: &Option<String>,
+        span: Span,
+    ) -> bool {
+        let PathOutcome::Resolved(vref) = self.resolve_value_path(lhs) else {
+            return false;
+        };
+        match vref {
+            ValueRef::ClockOrReset {
+                ty: child_ty,
+                inst_port: Some((inst_idx, flat_port, FieldDir::In)),
+                ..
+            } => {
+                if let Some(fp) = self.instances[inst_idx].flat_ports.get(&flat_port) {
+                    if fp.bound_rhs.is_some() {
+                        let prev = fp.span;
+                        let inst_name = self.instances[inst_idx].name.clone();
+                        self.elab.diags.push(
+                            Diagnostic::error(
+                                "E201",
+                                format!("duplicate binding for port `{flat_port}` of instance `{inst_name}`"),
+                                span,
+                            )
+                            .with_primary_label("second driver here")
+                            .with_secondary_label(prev, "first bound here"),
+                        );
+                        return true;
+                    }
+                }
+                match child_ty {
+                    FlatPortType::Clock => {
+                        if let PathOutcome::Resolved(ValueRef::ClockOrReset {
+                            name,
+                            ty: FlatPortType::Clock,
+                            ..
+                        }) = self.resolve_value_path(rhs)
+                        {
+                            self.bind_inst_flat_port_rhs(
+                                inst_idx,
+                                &flat_port,
+                                InstConnRhs::Signal(name),
+                                false,
+                                Some(self.top_segment_id),
+                                comments,
+                                trailing_comment,
+                                span,
+                            );
+                        } else {
+                            self.elab.diags.push(
+                                Diagnostic::error(
+                                    "E101",
+                                    format!("port `{flat_port}` expects a `Clock` signal"),
+                                    rhs.span,
+                                )
+                                .with_primary_label("expected `Clock`"),
+                            );
+                        }
+                    }
+                    FlatPortType::Reset(child_rk) => {
+                        if let PathOutcome::Resolved(ValueRef::ClockOrReset {
+                            name,
+                            ty: FlatPortType::Reset(parent_rk),
+                            ..
+                        }) = self.resolve_value_path(rhs)
+                        {
+                            if parent_rk != child_rk {
+                                self.elab.diags.push(
+                                    Diagnostic::error(
+                                        "E101",
+                                        format!("reset kind mismatch for port `{flat_port}`"),
+                                        rhs.span,
+                                    )
+                                    .with_primary_label("incompatible `Reset` polarity/sync mode"),
+                                );
+                            } else {
+                                self.bind_inst_flat_port_rhs(
+                                    inst_idx,
+                                    &flat_port,
+                                    InstConnRhs::Signal(name),
+                                    false,
+                                    Some(self.top_segment_id),
+                                    comments,
+                                    trailing_comment,
+                                    span,
+                                );
+                            }
+                        } else {
+                            self.elab.diags.push(
+                                Diagnostic::error(
+                                    "E101",
+                                    format!("port `{flat_port}` expects a `Reset` signal"),
+                                    rhs.span,
+                                )
+                                .with_primary_label("expected `Reset`"),
+                            );
+                        }
+                    }
+                    FlatPortType::Scalar(_) => unreachable!(),
+                }
+                true
+            }
+            ValueRef::Scalar {
+                ty: child_scalar,
+                kind:
+                    RefKind::InstPort {
+                        inst_idx,
+                        flat_port,
+                        child_dir: FieldDir::In,
+                    },
+                ..
+            } => {
+                if let Some(fp) = self.instances[inst_idx].flat_ports.get(&flat_port) {
+                    if fp.bound_rhs.is_some() {
+                        let prev = fp.span;
+                        let inst_name = self.instances[inst_idx].name.clone();
+                        self.elab.diags.push(
+                            Diagnostic::error(
+                                "E201",
+                                format!(
+                                    "submodule port `{inst_name}.{flat_port}` was already bound"
+                                ),
+                                span,
+                            )
+                            .with_primary_label("second driver here")
+                            .with_secondary_label(prev, "first bound here"),
+                        );
+                        return true;
+                    }
+                }
+
+                // Direct scalar signal/port on RHS -> `InstConnRhs::Signal(sig)`
+                if let PathOutcome::Resolved(ValueRef::Scalar {
+                    name,
+                    ty,
+                    kind,
+                }) = self.resolve_value_path(rhs)
+                {
+                    if self.check_scalar_type_match(&child_scalar, &ty, rhs.span, "assignment") {
+                        let actual_sig = match kind {
+                            RefKind::InstPort {
+                                inst_idx: other_inst,
+                                flat_port: other_port,
+                                ..
+                            } => self.ensure_inst_port_wire(other_inst, &other_port, rhs.span),
+                            _ => name,
+                        };
+                        self.bind_inst_flat_port_rhs(
+                            inst_idx,
+                            &flat_port,
+                            InstConnRhs::Signal(actual_sig),
+                            false,
+                            Some(self.top_segment_id),
+                            comments,
+                            trailing_comment,
+                            span,
+                        );
+                    }
+                    return true;
+                }
+
+                // Complex expression on RHS -> `InstConnRhs::Expr(expr_ir)` (zero intermediate wire!)
+                if let Some(rhs_ir) = self.lower_expr(rhs, Some(&child_scalar)) {
+                    if self.check_scalar_type_match(&child_scalar, &rhs_ir.ty, span, "assignment") {
+                        self.bind_inst_flat_port_rhs(
+                            inst_idx,
+                            &flat_port,
+                            InstConnRhs::Expr(rhs_ir),
+                            false,
+                            Some(self.top_segment_id),
+                            comments,
+                            trailing_comment,
+                            span,
+                        );
+                    }
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn lower_method_action_stmt(
+        &mut self,
+        expr: &Expr,
+        comments: &[String],
+        trailing_comment: &Option<String>,
+        span: Span,
+        out: &mut Vec<StmtIr>,
+    ) {
+        let mut calls: Vec<(&str, &[Expr], Span)> = Vec::new();
+        let mut cur = expr;
+        while let ExprKind::MethodCall { base, method, args } = &cur.kind {
+            if method == "setWhen" || method == "clearWhen" {
+                calls.push((method.as_str(), args.as_slice(), cur.span));
+                cur = base;
+            } else {
+                break;
+            }
+        }
+        calls.reverse();
+
+        if calls.is_empty() {
+            self.elab.diags.push(
+                Diagnostic::error(
+                    "E106",
+                    "method action statement must invoke `.setWhen(...)` or `.clearWhen(...)`",
+                    span,
+                )
+                .with_primary_label("invalid method action"),
+            );
+            return;
+        }
+
+        let Some((lv, lv_ty, _)) = self.lower_lvalue(cur) else {
+            return;
+        };
+
+        let last_idx = calls.len() - 1;
+        for (idx, (method_name, args, call_span)) in calls.into_iter().enumerate() {
+            if args.len() != 1 {
+                self.emit_method_arg_err(method_name, 1, args.len(), call_span);
+                continue;
+            }
+            let Some(cond_ir) = self.lower_expr(&args[0], Some(&ScalarType::Bool)) else {
+                continue;
+            };
+            if cond_ir.ty != ScalarType::Bool {
+                self.elab.diags.push(
+                    Diagnostic::error(
+                        "E101",
+                        format!(
+                            "`.{method_name}()` condition must be `Bool`, found `{}`",
+                            cond_ir.ty
+                        ),
+                        args[0].span,
+                    )
+                    .with_primary_label("expected `Bool`"),
+                );
+                continue;
+            }
+
+            let val_ir = match (method_name, &lv_ty) {
+                ("setWhen", ScalarType::Bool) => {
+                    ExprIr::new(ExprIrKind::BoolLit(true), ScalarType::Bool, call_span)
+                }
+                ("setWhen", ScalarType::Bits(w) | ScalarType::UInt(w)) => {
+                    let w = *w;
+                    let all_ones = if w >= 128 {
+                        u128::MAX
+                    } else {
+                        (1u128 << w) - 1
+                    };
+                    ExprIr::new(
+                        ExprIrKind::Lit {
+                            value: all_ones,
+                            width: w,
+                            signed: false,
+                            base: IntBase::Hex,
+                        },
+                        lv_ty.clone(),
+                        call_span,
+                    )
+                }
+                ("setWhen", _) => {
+                    self.elab.diags.push(
+                        Diagnostic::error(
+                            "E106",
+                            format!(
+                                "`.setWhen()` is only supported on `Bool`, `Bits`, or `UInt` targets, found `{lv_ty}`"
+                            ),
+                            call_span,
+                        )
+                        .with_primary_label("unsupported target type for `.setWhen()`"),
+                    );
+                    continue;
+                }
+                ("clearWhen", ScalarType::Bool) => {
+                    ExprIr::new(ExprIrKind::BoolLit(false), ScalarType::Bool, call_span)
+                }
+                ("clearWhen", ScalarType::Bits(w) | ScalarType::UInt(w)) => ExprIr::new(
+                    ExprIrKind::Lit {
+                        value: 0,
+                        width: *w,
+                        signed: false,
+                        base: IntBase::Dec,
+                    },
+                    lv_ty.clone(),
+                    call_span,
+                ),
+                ("clearWhen", ScalarType::SInt(w)) => ExprIr::new(
+                    ExprIrKind::Lit {
+                        value: 0,
+                        width: *w,
+                        signed: true,
+                        base: IntBase::Dec,
+                    },
+                    lv_ty.clone(),
+                    call_span,
+                ),
+                ("clearWhen", _) => {
+                    self.elab.diags.push(
+                        Diagnostic::error(
+                            "E106",
+                            format!(
+                                "`.clearWhen()` is not supported on target of type `{lv_ty}`"
+                            ),
+                            call_span,
+                        )
+                        .with_primary_label("unsupported target type for `.clearWhen()`"),
+                    );
+                    continue;
+                }
+                _ => unreachable!(),
+            };
+
+            out.push(StmtIr::If {
+                cond: cond_ir,
+                then_body: vec![StmtIr::Assign {
+                    lhs: lv.clone(),
+                    rhs: val_ir,
+                    comments: Vec::new(),
+                    trailing_comment: if idx == last_idx {
+                        trailing_comment.clone()
+                    } else {
+                        None
+                    },
+                    span: call_span,
+                }],
+                else_body: Vec::new(),
+                else_comments: Vec::new(),
+                comments: if idx == 0 {
+                    comments.to_vec()
+                } else {
+                    Vec::new()
+                },
+                span: call_span,
+            });
+        }
+    }
+
+    fn infer_expr_width_expr(&self, expr: &ExprIr) -> Option<String> {
+        if !self.emit_param_refs {
+            return None;
+        }
+        match &expr.kind {
+            ExprIrKind::Signal(name) => {
+                if let Some(&idx) = self.signal_index.get(name) {
+                    return self.signals[idx].width_expr.clone();
+                }
+                if let Some(&idx) = self.port_index.get(name) {
+                    return self.ports[idx].width_expr.clone();
+                }
+                None
+            }
+            ExprIrKind::AddExt { lhs, rhs } | ExprIrKind::SubExt { lhs, rhs } => {
+                let w = self
+                    .infer_expr_width_expr(lhs)
+                    .or_else(|| self.infer_expr_width_expr(rhs))?;
+                Some(format!("{w} + 1"))
+            }
+            ExprIrKind::Binary { op, lhs, rhs } => match op {
+                BinaryOp::Mul => {
+                    let lw = self.infer_expr_width_expr(lhs);
+                    let rw = self.infer_expr_width_expr(rhs);
+                    match (lw, rw) {
+                        (Some(a), Some(b)) => Some(format!("{a} + {b}")),
+                        (Some(a), None) => Some(format!("{a} + {}", rhs.ty.width())),
+                        (None, Some(b)) => Some(format!("{} + {b}", lhs.ty.width())),
+                        (None, None) => None,
+                    }
+                }
+                BinaryOp::BitAnd
+                | BinaryOp::BitOr
+                | BinaryOp::BitXor
+                | BinaryOp::Shl
+                | BinaryOp::Shr
+                | BinaryOp::Add
+                | BinaryOp::Sub => self
+                    .infer_expr_width_expr(lhs)
+                    .or_else(|| self.infer_expr_width_expr(rhs)),
+                _ => None,
+            },
+            ExprIrKind::Unary {
+                op: UnaryOp::BitNot | UnaryOp::Neg,
+                expr: inner,
+            } => self.infer_expr_width_expr(inner),
+            ExprIrKind::Ternary {
+                then_expr,
+                else_expr,
+                ..
+            } => self
+                .infer_expr_width_expr(then_expr)
+                .or_else(|| self.infer_expr_width_expr(else_expr)),
+            ExprIrKind::Cast { expr: inner, kind } => match kind {
+                CastKind::SignedWrap | CastKind::UnsignedWrap => self.infer_expr_width_expr(inner),
+                CastKind::Trunc { to } => {
+                    if let ExprIrKind::AddExt { lhs, .. } | ExprIrKind::SubExt { lhs, .. } =
+                        &inner.kind
+                    {
+                        if lhs.ty.width() == *to {
+                            return self.infer_expr_width_expr(lhs);
+                        }
+                    }
+                    None
+                }
+                _ => None,
+            },
+            ExprIrKind::CdcSync(inner) => self.infer_expr_width_expr(inner),
+            _ => None,
         }
     }
 
@@ -5166,6 +6405,9 @@ impl<'a, 'b> ModuleLowerer<'a, 'b> {
         &mut self,
         arm: &MatchArm,
         scrut_ty: &ScalarType,
+        area_name: Option<&str>,
+        area_loop_depth: usize,
+        inferred_seqs: &mut Vec<SeqBlockIr>,
     ) -> Option<MatchArmIr> {
         let pat_ir = match &arm.pattern {
             Pattern::Wildcard => MatchPatIr::Wildcard,
@@ -5189,7 +6431,16 @@ impl<'a, 'b> ModuleLowerer<'a, 'b> {
             }
         };
         let mut body_ir = Vec::new();
-        self.lower_stmts(&arm.body, false, &mut body_ir);
+        self.lower_stmts_with_ctx(
+            &arm.body,
+            false,
+            false,
+            area_name,
+            area_loop_depth,
+            None,
+            inferred_seqs,
+            &mut body_ir,
+        );
         Some(MatchArmIr {
             pattern: pat_ir,
             body: body_ir,
@@ -5272,6 +6523,7 @@ impl<'a, 'b> ModuleLowerer<'a, 'b> {
                             lhs: wi.lhs,
                             rhs: wi.rhs,
                             comments: wi.comments,
+                            trailing_comment: wi.trailing_comment,
                             span: wi.span,
                         });
                     } else {
@@ -5313,6 +6565,7 @@ impl<'a, 'b> ModuleLowerer<'a, 'b> {
                             lhs,
                             rhs,
                             comments: s_comments,
+                            trailing_comment: s_trailing,
                             span: s_span,
                         } = stmt
                         {
@@ -5320,6 +6573,7 @@ impl<'a, 'b> ModuleLowerer<'a, 'b> {
                                 lhs,
                                 rhs,
                                 comments: s_comments,
+                                trailing_comment: s_trailing,
                                 span: s_span,
                             });
                         }
@@ -5492,14 +6746,34 @@ fn make_value_ref(prefix: String, ty: ResolvedType, source: CompositeSource) -> 
                 kind,
             }
         }
-        ResolvedType::Clock => ValueRef::ClockOrReset {
-            name: prefix,
-            ty: FlatPortType::Clock,
-        },
-        ResolvedType::Reset(rk_val) => ValueRef::ClockOrReset {
-            name: prefix,
-            ty: FlatPortType::Reset(rk_val),
-        },
+        ResolvedType::Clock => {
+            let inst_port = match source {
+                CompositeSource::InstPort {
+                    inst_idx,
+                    child_dir,
+                } => Some((inst_idx, prefix.clone(), child_dir)),
+                _ => None,
+            };
+            ValueRef::ClockOrReset {
+                name: prefix,
+                ty: FlatPortType::Clock,
+                inst_port,
+            }
+        }
+        ResolvedType::Reset(rk_val) => {
+            let inst_port = match source {
+                CompositeSource::InstPort {
+                    inst_idx,
+                    child_dir,
+                } => Some((inst_idx, prefix.clone(), child_dir)),
+                _ => None,
+            };
+            ValueRef::ClockOrReset {
+                name: prefix,
+                ty: FlatPortType::Reset(rk_val),
+                inst_port,
+            }
+        }
         ResolvedType::Vec { elem, len } => {
             if let CompositeSource::Signal(rk) = &source {
                 if let ResolvedType::Scalar(s) = elem.as_ref() {
@@ -5703,9 +6977,186 @@ fn rewidth_scalar(ty: &ScalarType, width: usize) -> ScalarType {
     }
 }
 
+fn shrink_arith_by_1(ty: &ScalarType) -> Option<ScalarType> {
+    match ty {
+        ScalarType::UInt(w) if *w > 1 => Some(ScalarType::UInt(w - 1)),
+        ScalarType::SInt(w) if *w > 1 => Some(ScalarType::SInt(w - 1)),
+        _ => None,
+    }
+}
+
+fn expr_uses_any_key(expr: &Expr, map: &HashMap<String, String>) -> bool {
+    if map.is_empty() {
+        return false;
+    }
+    let keys: HashSet<String> = map.keys().cloned().collect();
+    expr_uses_any(expr, &keys)
+}
+
+fn format_verilog_param_expr(
+    expr: &Expr,
+    subst: &HashMap<String, String>,
+    const_env: &ConstEnv,
+) -> Option<String> {
+    if !is_verilog_param_arith_expr(expr) {
+        return None;
+    }
+    format_verilog_param_expr_prec(expr, subst, const_env, 0)
+}
+
+fn format_verilog_param_expr_prec(
+    expr: &Expr,
+    subst: &HashMap<String, String>,
+    const_env: &ConstEnv,
+    parent_prec: u8,
+) -> Option<String> {
+    match &expr.kind {
+        ExprKind::Int(v) => Some(v.to_string()),
+        ExprKind::Ident(name) => {
+            if let Some(sym) = subst.get(name) {
+                Some(sym.clone())
+            } else if let Some(ConstVal::Int(v)) = const_env.get(name) {
+                Some(v.to_string())
+            } else {
+                None
+            }
+        }
+        ExprKind::Unary {
+            op: UnaryOp::Neg,
+            expr: inner,
+        } => {
+            let s = format_verilog_param_expr_prec(inner, subst, const_env, 3)?;
+            let out = format!("-{s}");
+            if parent_prec > 2 {
+                Some(format!("({out})"))
+            } else {
+                Some(out)
+            }
+        }
+        ExprKind::Binary { op, lhs, rhs } => {
+            let (op_str, prec, rhs_prec) = match op {
+                BinaryOp::Add => ("+", 1, 1),
+                BinaryOp::Sub => ("-", 1, 2),
+                BinaryOp::Mul => ("*", 2, 2),
+                _ => return None,
+            };
+            let l = format_verilog_param_expr_prec(lhs, subst, const_env, prec)?;
+            let r = format_verilog_param_expr_prec(rhs, subst, const_env, rhs_prec)?;
+            let out = format!("{l} {op_str} {r}");
+            if prec < parent_prec {
+                Some(format!("({out})"))
+            } else {
+                Some(out)
+            }
+        }
+        _ => None,
+    }
+}
+
+fn collect_type_width_exprs(
+    elab: &Elaborator<'_>,
+    ty: &TypeExpr,
+    subst: &HashMap<String, String>,
+    const_env: &ConstEnv,
+    is_signal: bool,
+) -> Vec<Option<String>> {
+    match ty {
+        TypeExpr::Bool => vec![None],
+        TypeExpr::Clock | TypeExpr::Reset { .. } => {
+            if is_signal {
+                Vec::new()
+            } else {
+                vec![None]
+            }
+        }
+        TypeExpr::Bits(w) | TypeExpr::UInt(w) | TypeExpr::SInt(w) => {
+            let expr_str = if expr_uses_any_key(w, subst) {
+                format_verilog_param_expr(w, subst, const_env)
+            } else {
+                None
+            };
+            vec![expr_str]
+        }
+        TypeExpr::Vec(elem, len_expr) => {
+            let mut scratch = DiagnosticBag::new();
+            let len = match eval_const_expr(len_expr, const_env, &mut scratch) {
+                Some(ConstVal::Int(v)) if v >= 1 => v as usize,
+                _ => return Vec::new(),
+            };
+            let elem_is_scalar = match elem.as_ref() {
+                TypeExpr::Bool
+                | TypeExpr::Bits(_)
+                | TypeExpr::UInt(_)
+                | TypeExpr::SInt(_) => true,
+                TypeExpr::Named { name, .. } => elab.enums.contains_key(name),
+                _ => false,
+            };
+            if is_signal && elem_is_scalar {
+                collect_type_width_exprs(elab, elem, subst, const_env, true)
+            } else {
+                let elem_exprs = collect_type_width_exprs(elab, elem, subst, const_env, is_signal);
+                let mut out = Vec::with_capacity(elem_exprs.len() * len);
+                for _ in 0..len {
+                    out.extend(elem_exprs.iter().cloned());
+                }
+                out
+            }
+        }
+        TypeExpr::Named { name, args } => {
+            if elab.enums.contains_key(name) {
+                return vec![None];
+            }
+            let Some(&(bundle_fid, ref bundle_decl)) = elab.program.bundles.get(name) else {
+                return vec![None];
+            };
+            let mut scratch = DiagnosticBag::new();
+            let mut b_env = elab
+                .file_envs
+                .get(&bundle_fid)
+                .cloned()
+                .unwrap_or_else(ConstEnv::new);
+            b_env.push_scope();
+
+            let mut b_subst: HashMap<String, String> = HashMap::new();
+            for (idx, bp) in bundle_decl.params.iter().enumerate() {
+                if let Some(arg) = args.get(idx) {
+                    if let Some(ConstVal::Int(v)) = eval_const_expr(arg, const_env, &mut scratch) {
+                        b_env.define(bp.name.clone(), ConstVal::Int(v));
+                    }
+                    if expr_uses_any_key(arg, subst) {
+                        if let Some(s) = format_verilog_param_expr(arg, subst, const_env) {
+                            b_subst.insert(bp.name.clone(), s);
+                        }
+                    }
+                } else if let Some(def) = &bp.default {
+                    if let Some(ConstVal::Int(v)) = eval_const_expr(def, &b_env, &mut scratch) {
+                        b_env.define(bp.name.clone(), ConstVal::Int(v));
+                    }
+                    if expr_uses_any_key(def, &b_subst) {
+                        if let Some(s) = format_verilog_param_expr(def, &b_subst, &b_env) {
+                            b_subst.insert(bp.name.clone(), s);
+                        }
+                    }
+                }
+            }
+
+            let mut out = Vec::new();
+            for f in &bundle_decl.fields {
+                out.extend(collect_type_width_exprs(
+                    elab, &f.ty, &b_subst, &b_env, is_signal,
+                ));
+            }
+            out
+        }
+    }
+}
+
 fn is_const_expr_ir(expr: &ExprIr) -> bool {
     match &expr.kind {
-        ExprIrKind::Lit { .. } | ExprIrKind::BoolLit(_) | ExprIrKind::EnumLit { .. } => true,
+        ExprIrKind::Lit { .. }
+        | ExprIrKind::BoolLit(_)
+        | ExprIrKind::EnumLit { .. }
+        | ExprIrKind::ParamRef { .. } => true,
         ExprIrKind::Unary { expr: inner, .. }
         | ExprIrKind::Cast { expr: inner, .. }
         | ExprIrKind::Repeat { expr: inner, .. }
@@ -5831,6 +7282,7 @@ fn project_stmts(stmts: &[StmtIr], keep: &impl Fn(&LValueIr) -> bool) -> Vec<Stm
                 lhs,
                 rhs,
                 comments,
+                trailing_comment,
                 span,
             } => {
                 if keep(lhs) {
@@ -5838,6 +7290,7 @@ fn project_stmts(stmts: &[StmtIr], keep: &impl Fn(&LValueIr) -> bool) -> Vec<Stm
                         lhs: lhs.clone(),
                         rhs: rhs.clone(),
                         comments: comments.clone(),
+                        trailing_comment: trailing_comment.clone(),
                         span: *span,
                     });
                 }
@@ -5988,6 +7441,14 @@ fn collect_used_enums(module: &ModuleIr, all_enums: &HashMap<String, EnumIr>) ->
         }
     }
 
+    for inst in &module.instances {
+        for conn in &inst.connections {
+            if let InstConnRhs::Expr(e) = &conn.rhs {
+                collect_enums_in_expr(e, &mut seen, &mut order);
+            }
+        }
+    }
+
     order
         .into_iter()
         .filter_map(|name| all_enums.get(&name).cloned())
@@ -6070,7 +7531,10 @@ fn collect_enums_in_expr(expr: &ExprIr, seen: &mut HashSet<String>, order: &mut 
             collect_enums_in_expr(then_expr, seen, order);
             collect_enums_in_expr(else_expr, seen, order);
         }
-        ExprIrKind::Lit { .. } | ExprIrKind::BoolLit(_) | ExprIrKind::Signal(_) => {}
+        ExprIrKind::Lit { .. }
+        | ExprIrKind::BoolLit(_)
+        | ExprIrKind::ParamRef { .. }
+        | ExprIrKind::Signal(_) => {}
     }
 }
 
@@ -6078,10 +7542,11 @@ fn collect_enums_in_expr(expr: &ExprIr, seen: &mut HashSet<String>, order: &mut 
 mod tests {
     use std::collections::HashMap;
 
+    use crate::analyze::analyze_design;
     use crate::diag::{DiagnosticBag, Severity};
     use crate::elaborate::elaborate_program;
     use crate::elaborate::types::{FieldDir, FlatPortType, ScalarType};
-    use crate::ir::{CastKind, DesignIr, ExprIrKind, LValueIr, StmtIr};
+    use crate::ir::{CastKind, DesignIr, ExprIrKind, InstConnRhs, LValueIr, SignalKind, StmtIr};
     use crate::loader::load_from_str;
     use crate::span::SourceMap;
 
@@ -6118,6 +7583,13 @@ mod tests {
         diags.errors().map(|d| d.code).collect()
     }
 
+    fn analyze_codes(src: &str) -> Vec<&'static str> {
+        let (design, _) = elab_ok(src, &HashMap::new(), None);
+        let mut diags = DiagnosticBag::new();
+        analyze_design(&design, &mut diags);
+        diags.errors().map(|d| d.code).collect()
+    }
+
     const ACC_COUNTER_SRC: &str = r#"
         bundle Handshake<W: usize = 8> {
             valid: out Bool,
@@ -6136,17 +7608,17 @@ mod tests {
         ) {
             domain sys(clk, rst_n);
 
-            reg acc:     UInt<WIDTH> init(0);
-            reg valid_q: Bool init(false);
+            acc:     UInt<WIDTH> init(0);
+            valid_q: Bool init(false);
 
             // Accumulator control
             area acc_ctrl {
-                wire is_max: Bool = (acc == MAX_VAL);
+                is_max: Bool = (acc == MAX_VAL);
                 if en {
                     if is_max {
                         acc = 0;
                     } else {
-                        acc = acc + din;
+                        acc = (acc + din).trunc(WIDTH);
                     }
                 }
             }
@@ -6174,6 +7646,15 @@ mod tests {
 
         let m = &design.modules[0];
         assert_eq!(m.name, "AccCounter");
+        // Parameter preservation (Item 5)
+        assert_eq!(m.params.len(), 2);
+        assert_eq!(m.params[0].name, "WIDTH");
+        assert_eq!(m.params[0].default_val, 8);
+        assert_eq!(m.params[1].name, "MAX_VAL");
+        assert_eq!(m.params[1].default_val, 100);
+        assert_eq!(m.find_port("din").unwrap().width_expr.as_deref(), Some("WIDTH"));
+        assert_eq!(m.find_port("tx_data").unwrap().width_expr.as_deref(), Some("WIDTH"));
+        assert_eq!(m.find_signal("acc").unwrap().width_expr.as_deref(), Some("WIDTH"));
 
         // 7 flattened ports
         let port_summary: Vec<(&str, FieldDir)> =
@@ -6203,6 +7684,12 @@ mod tests {
         assert_eq!(acc_ctrl.local_signals, vec!["acc_ctrl_is_max"]);
         assert_eq!(acc_ctrl.assigns.len(), 1);
         assert_eq!(acc_ctrl.assigns[0].lhs, LValueIr::Signal("acc_ctrl_is_max".to_string()));
+        // `acc == MAX_VAL` emits `ExprIrKind::ParamRef { name: "MAX_VAL", value: 100 }`
+        assert!(matches!(
+            &acc_ctrl.assigns[0].rhs.kind,
+            ExprIrKind::Binary { rhs, .. }
+                if matches!(&rhs.kind, ExprIrKind::ParamRef { name, value: 100 } if name == "MAX_VAL")
+        ));
         assert!(acc_ctrl.comb_blocks.is_empty());
         assert_eq!(acc_ctrl.seq_blocks.len(), 1);
         assert!(acc_ctrl.seq_blocks[0].has_reset);
@@ -6229,11 +7716,11 @@ mod tests {
     }
 
     #[test]
-    fn multi_and_single_specialization_naming_and_dependency_order() {
+    fn parameter_preservation_and_concrete_overflow_check() {
         let mut extra = HashMap::new();
         extra.insert("acc.shdl".to_string(), ACC_COUNTER_SRC.to_string());
 
-        // Single specialization keeps exact name `AccCounter`
+        // Single instantiation keeps single parameterized `AccCounter`
         let single_src = r#"
             import "./acc.shdl";
             module Top(
@@ -6243,7 +7730,7 @@ mod tests {
                 din:   in UInt<8>,
                 tx:    master Handshake<8>,
             ) {
-                wire mid: Handshake<8>;
+                mid: Handshake<8>;
                 inst u0 = AccCounter<8, 100>(
                     clk = clk,
                     rst_n = rst_n,
@@ -6261,17 +7748,21 @@ mod tests {
         let top_mod = &single.modules[1];
         assert_eq!(top_mod.instances.len(), 1);
         assert_eq!(top_mod.instances[0].module_name, "AccCounter");
+        assert_eq!(
+            top_mod.instances[0].param_args,
+            vec![("WIDTH".to_string(), 8), ("MAX_VAL".to_string(), 100)]
+        );
         // Verify zero redundant wires: tx bound directly to mid_valid/mid_ready/mid_data
-        let conns: Vec<(&str, &str)> = top_mod.instances[0]
+        let conns: Vec<(&str, Option<&str>)> = top_mod.instances[0]
             .connections
             .iter()
-            .map(|c| (c.port_name.as_str(), c.signal.as_str()))
+            .map(|c| (c.port_name.as_str(), c.as_signal()))
             .collect();
-        assert!(conns.contains(&("tx_valid", "mid_valid")));
-        assert!(conns.contains(&("tx_ready", "mid_ready")));
-        assert!(conns.contains(&("tx_data", "mid_data")));
+        assert!(conns.contains(&("tx_valid", Some("mid_valid"))));
+        assert!(conns.contains(&("tx_ready", Some("mid_ready"))));
+        assert!(conns.contains(&("tx_data", Some("mid_data"))));
 
-        // Two distinct specializations rename both and rewrite InstIr::module_name
+        // Two instantiations with different params emit ONE parameterized `AccCounter`
         let multi_src = r#"
             import "./acc.shdl";
             module Top(
@@ -6301,23 +7792,39 @@ mod tests {
         "#;
         let (multi, _) = elab_ok(multi_src, &extra, None);
         let names: Vec<&str> = multi.modules.iter().map(|m| m.name.as_str()).collect();
+        assert_eq!(names, vec!["AccCounter", "Top"]);
+        let top_multi = &multi.modules[1];
+        assert_eq!(top_multi.instances[0].module_name, "AccCounter");
         assert_eq!(
-            names,
-            vec![
-                "AccCounter_WIDTH_8_MAX_VAL_100",
-                "AccCounter_WIDTH_16_MAX_VAL_255",
-                "Top",
-            ]
+            top_multi.instances[0].param_args,
+            vec![("WIDTH".to_string(), 8), ("MAX_VAL".to_string(), 100)]
         );
-        let top_multi = &multi.modules[2];
+        assert_eq!(top_multi.instances[1].module_name, "AccCounter");
         assert_eq!(
-            top_multi.instances[0].module_name,
-            "AccCounter_WIDTH_8_MAX_VAL_100"
+            top_multi.instances[1].param_args,
+            vec![("WIDTH".to_string(), 16), ("MAX_VAL".to_string(), 255)]
         );
-        assert_eq!(
-            top_multi.instances[1].module_name,
-            "AccCounter_WIDTH_16_MAX_VAL_255"
-        );
+
+        // Strict compile-time overflow check still catches `AccCounter<8, 300>` (E103)!
+        let overflow_src = r#"
+            import "./acc.shdl";
+            module Top(
+                clk:   in Clock,
+                rst_n: in Reset(async, low),
+                en:    in Bool,
+                din8:  in UInt<8>,
+                tx8:   master Handshake<8>,
+            ) {
+                inst u_bad = AccCounter<8, 300>(
+                    clk = clk,
+                    rst_n = rst_n,
+                    en = en,
+                    din = din8,
+                    tx <> tx8,
+                );
+            }
+        "#;
+        assert_eq!(elab_err_codes(overflow_src, &extra), vec!["E103"]);
     }
 
     #[test]
@@ -6338,23 +7845,23 @@ mod tests {
                 rst:  in Reset(sync, high),
                 din:  in Vec<SInt<8>, TAPS>,
                 dout: out SInt<16>,
-                sum_ext: out SInt<17>,
+                sum_ext: out SInt<18>,
             ) {
                 domain sys(clk, rst);
 
-                wire prods: Vec<SInt<16>, TAPS>;
+                prods: Vec<SInt<16>, TAPS>;
 
                 for i in 0..TAPS {
                     area tap {
-                        wire coeff: SInt<8> = cfg.coeffs[i];
-                        wire prod: SInt<16> = din[i] * coeff;
+                        coeff: SInt<8> = cfg.coeffs[i];
+                        prod: SInt<16> = din[i] * coeff;
                         prods[i] = prod;
                     }
                 }
 
                 gen if cfg.enable_sat {
-                    wire s01: SInt<17> = prods[0].add_ext(prods[1]);
-                    wire s2_ext: SInt<17> = prods[2].sext(17);
+                    s01: SInt<17> = prods[0] + prods[1];
+                    s2_ext: SInt<17> = prods[2].resize(17);
                     sum_ext = s01 + s2_ext;
                     dout = sum_ext.trunc(16);
                 } else {
@@ -6389,7 +7896,7 @@ mod tests {
             } if matches!(expr.kind, ExprIrKind::Lit { value: 12, width: 8, signed: true, .. })
         ));
 
-        // Verify add_ext, sext, trunc in gen-if taken branch
+        // Verify `+` -> AddExt, `.resize(17)` on SInt<16> -> Sext, `.trunc(16)` -> Trunc
         let top_a = &m.areas[3];
         assert!(top_a.assigns.iter().any(|a| {
             a.lhs == LValueIr::Signal("s01".to_string())
@@ -6426,17 +7933,17 @@ mod tests {
                 rst_n: in Reset(async, low),
                 en:    in Bool,
                 din:   in UInt<8>,
-                dout:  out UInt<8>,
+                dout:  out UInt<9>,
             ) {
                 domain sys(clk, rst_n);
 
                 // Stage 1 pipeline reg
-                reg d1: UInt<8> next(din);
+                d1: UInt<8> next(din);
                 // Stage 2 gated reg
-                reg d2: UInt<8> next_when(en, d1) init(0);
+                d2: UInt<8> next_when(en, d1) init(0);
 
-                reg with_rst: UInt<8> init(0);
-                reg no_rst:   UInt<8>;
+                with_rst: UInt<8> init(0);
+                no_rst:   UInt<8> asReg();
 
                 area mixed {
                     if en {
@@ -6511,7 +8018,7 @@ mod tests {
                 busy:  out Bool,
             ) {
                 domain sys(clk, rst_n);
-                reg state: FsmState init(FsmState::Idle);
+                state: FsmState init(FsmState::Idle);
 
                 area fsm_ctrl {
                     busy = false;
@@ -6556,7 +8063,7 @@ mod tests {
     }
 
     #[test]
-    fn post_inst_port_access_and_dynamic_flat_vec_select_and_cdc_sync() {
+    fn post_inst_port_access_direct_binding_and_dynamic_flat_vec_select_and_cdc_sync() {
         let src = r#"
             module Child(
                 a: in  UInt<8>,
@@ -6578,14 +8085,14 @@ mod tests {
                 inst u_c = Child();
 
                 on dom_a {
-                    reg r_a: UInt<8>;
+                    r_a: UInt<8> asReg();
                     area {
                         r_a = vals[sel];
                     }
                 }
 
                 on dom_b {
-                    reg r_b: UInt<8>;
+                    r_b: UInt<8> asReg();
                     area {
                         r_b = cdc_sync(r_a);
                     }
@@ -6601,17 +8108,20 @@ mod tests {
         let top = &design.modules[1];
         assert_eq!(top.find_port("vals_0").unwrap().ty, FlatPortType::Scalar(ScalarType::UInt(8)));
         assert_eq!(top.find_port("vals_2").unwrap().ty, FlatPortType::Scalar(ScalarType::UInt(8)));
-        assert!(top.find_signal("u_c_a").is_some());
+        // Item 3: post-inst `u_c.a = r_b;` binds directly to `.a(r_b)` with ZERO intermediate `u_c_a` wire!
+        assert!(top.find_signal("u_c_a").is_none());
         assert!(top.find_signal("u_c_b").is_some());
         assert_eq!(top.instances[0].connections.len(), 2);
+        assert_eq!(top.instances[0].connections[0].as_signal(), Some("r_b"));
+        assert_eq!(top.instances[0].connections[1].as_signal(), Some("u_c_b"));
     }
 
     #[test]
     fn error_e101_type_mismatches() {
         let codes = elab_err_codes(
             r#"
-            module Bad(a: in UInt<8>, b: in SInt<8>, c: in Bits<8>, y: out UInt<8>) {
-                wire x: Bits<8> = c + c;
+            module Bad(a: in UInt<8>, b: in SInt<8>, c: in Bits<8>, y: out UInt<9>) {
+                x: Bits<8> = c + c;
                 y = a + b;
             }
             "#,
@@ -6625,7 +8135,7 @@ mod tests {
         let codes = elab_err_codes(
             r#"
             module Bad(a: in UInt<8>, b: in UInt<16>, y: out UInt<8>) {
-                wire z: Bits<0>;
+                z: Bits<0>;
                 y = a + b;
             }
             "#,
@@ -6640,8 +8150,8 @@ mod tests {
             r#"
             module Bad(clk: in Clock, rst: in Reset(async, low)) {
                 domain sys(clk, rst);
-                reg x: UInt<4> init(16);
-                reg s: SInt<4> init(8);
+                x: UInt<4> init(16);
+                s: SInt<4> init(8);
             }
             "#,
             &HashMap::new(),
@@ -6676,16 +8186,19 @@ mod tests {
     }
 
     #[test]
-    fn error_e106_invalid_zext_narrowing() {
+    fn error_e106_removed_methods_zext_sext_add_ext_sub_ext() {
         let codes = elab_err_codes(
             r#"
-            module Bad(a: in UInt<8>, y: out UInt<4>) {
-                y = a.zext(4);
+            module Bad(a: in UInt<8>, b: in SInt<8>, y1: out UInt<16>, y2: out SInt<16>, y3: out UInt<9>, y4: out UInt<9>) {
+                y1 = a.zext(16);
+                y2 = b.sext(16);
+                y3 = a.add_ext(a);
+                y4 = a.sub_ext(a);
             }
             "#,
             &HashMap::new(),
         );
-        assert_eq!(codes, vec!["E106"]);
+        assert_eq!(codes, vec!["E106", "E106", "E106", "E106"]);
     }
 
     #[test]
@@ -6695,7 +8208,7 @@ mod tests {
             module Bad(clk_a: in Clock, clk_b: in Clock) {
                 domain a(clk_a);
                 domain b(clk_b);
-                reg x: Bool;
+                x: Bool asReg();
             }
             "#,
             &HashMap::new(),
@@ -6706,7 +8219,7 @@ mod tests {
             r#"
             module Bad(clk: in Clock) {
                 domain free_run(clk);
-                reg x: UInt<8> init(0);
+                x: UInt<8> init(0);
             }
             "#,
             &HashMap::new(),
@@ -6760,7 +8273,7 @@ mod tests {
                 flag:  out Bool,
             ) {
                 domain sys(clk, rst_n);
-                reg mem: Vec<UInt<8>, 4> init(0);
+                mem: Vec<UInt<8>, 4> init(0);
 
                 area mem_wr {
                     if we {
@@ -6770,7 +8283,7 @@ mod tests {
 
                 for i in 0..=1 {
                     area {
-                        wire k: UInt<8> = i;
+                        k: UInt<8> = i;
                     }
                 }
 
@@ -6890,7 +8403,7 @@ mod tests {
             module Top(clk_a: in Clock, clk_b: in Clock) {
                 domain a(clk_a);
                 domain b(clk_b);
-                on a { reg ra: Bool; }
+                on a { ra: Bool asReg(); }
                 on b {
                     area {
                         ra = true;
@@ -6926,8 +8439,11 @@ mod tests {
         assert_eq!(design.top, "Chain_N_2");
         let names: Vec<&str> = design.modules.iter().map(|m| m.name.as_str()).collect();
         assert_eq!(names, vec!["Chain_N_1", "Chain_N_2"]);
+        assert!(design.modules[0].params.is_empty());
+        assert!(design.modules[1].params.is_empty());
         assert_eq!(design.modules[1].instances.len(), 1);
         assert_eq!(design.modules[1].instances[0].module_name, "Chain_N_1");
+        assert!(design.modules[1].instances[0].param_args.is_empty());
     }
 
     #[test]
@@ -6948,7 +8464,7 @@ mod tests {
         let err_codes = elab_err_codes(
             r#"
             module WidthMismatch() {
-                wire y: UInt<16> = 8'd5;
+                y: UInt<16> = 8'd5;
             }
             "#,
             &HashMap::new(),
@@ -6970,13 +8486,13 @@ mod tests {
                 domain dom_b(clk_b);
 
                 on dom_a {
-                    reg ra_rst: Bool init(false);
-                    reg ra_raw: Bool;
+                    ra_rst: Bool init(false);
+                    ra_raw: Bool asReg();
                     ra_rst = a;
                     ra_raw = a;
                 }
                 on dom_b {
-                    reg rb: Bool;
+                    rb: Bool asReg();
                     rb = b;
                 }
             }
@@ -7000,7 +8516,7 @@ mod tests {
         // Independent top-level assigns stay as separate AssignIrs (not merged into CombBlockIr)
         let multi_assign_src = r#"
             module MultiAssign(a: in UInt<8>, b: in UInt<8>, y: out UInt<8>) {
-                wire x: UInt<8> = a;
+                x: UInt<8> = a;
                 x = b;
                 y = a;
                 y = b;
@@ -7017,6 +8533,7 @@ mod tests {
             .map(|a| a.lhs.signal_name())
             .collect();
         assert_eq!(all_assigns, vec!["x", "x", "y", "y"]);
+        assert_eq!(analyze_codes(multi_assign_src), vec!["E201", "E201"]);
     }
 
     #[test]
@@ -7024,11 +8541,11 @@ mod tests {
         // Duplicate complex inline `=` binding emits E201
         let dup_complex = elab_err_codes(
             r#"
-            module Sub(din: in UInt<8>, dout: out UInt<8>) {
+            module Sub(din: in UInt<9>, dout: out UInt<9>) {
                 dout = din;
             }
             module Top(a: in UInt<8>, b: in UInt<8>) {
-                wire arr: Vec<UInt<8>, 2>;
+                arr: Vec<UInt<9>, 2>;
                 inst u = Sub(
                     din  = a + b,
                     din  = a + 1,
@@ -7049,8 +8566,8 @@ mod tests {
                 tx.valid = tx.ready;
             }
             module Top(r: in Bool) {
-                wire b1: Hs;
-                wire b2: Hs;
+                b1: Hs;
+                b2: Hs;
                 inst u1 = Sub(tx <> b1, tx <> b2);
                 inst u2 = Sub(tx <> b1);
                 u2.tx.ready = r;
@@ -7072,7 +8589,7 @@ mod tests {
             }
             module Top(clk: in Clock) {
                 domain sys(clk);
-                reg r_bus: Hs;
+                r_bus: Hs asReg();
                 inst u = Sub(tx <> r_bus);
             }
             "#,
@@ -7087,7 +8604,7 @@ mod tests {
             bundle Hs { valid: out Bool, ready: in Bool }
             module MySub(a: in Bool) {}
             module Top(x: in Bool) {
-                wire b: Hs;
+                b: Hs;
                 inst u1 = MySub(no_such = x);
                 inst u2 = MySub(no_such_bus <> b);
             }
@@ -7114,18 +8631,18 @@ mod tests {
                 domain sys(clk);
 
                 for i in 0..2 {
-                    wire w: UInt<8> = din + i;
+                    w: UInt<9> = din + i;
                 }
 
                 for i in 0..=1 {
                     area {
-                        wire k: UInt<8> = din + i;
+                        k: UInt<9> = din + i;
                     }
                 }
 
                 area foo {
                     for i in 0..2 {
-                        wire t: UInt<8> = din + i;
+                        t: UInt<9> = din + i;
                     }
                 }
 
@@ -7155,7 +8672,7 @@ mod tests {
             module Top(clk_a: in Clock, clk_b: in Clock, src_bus: slave DataBus) {
                 domain a(clk_a);
                 domain b(clk_b);
-                on a { reg dst: DataBus; }
+                on a { dst: DataBus asReg(); }
                 dst <> src_bus;
             }
             "#,
@@ -7170,7 +8687,7 @@ mod tests {
             module Top(clk_a: in Clock, clk_b: in Clock, src_bus: slave DataBus) {
                 domain a(clk_a);
                 domain b(clk_b);
-                on a { reg dst: DataBus; }
+                on a { dst: DataBus asReg(); }
                 on b {
                     area {
                         dst <> src_bus;
@@ -7201,11 +8718,11 @@ mod tests {
         let src = r#"
             module OrderCheck(en1: in Bool, en2: in Bool, dout: out UInt<8>) {
                 area chain {
-                    wire y: UInt<8> = 0;
+                    y: UInt<8> = 0;
                     if en1 {
                         y = 1;
                     }
-                    wire z: UInt<8> = y;
+                    z: UInt<8> = y;
                     if en2 {
                         z = 2;
                     }
@@ -7246,7 +8763,7 @@ mod tests {
             module Src(tx: master Hs) { tx.valid = tx.ready; }
             module Dst(rx: slave Hs) { rx.ready = rx.valid; }
             module Top() {
-                wire w: Hs;
+                w: Hs;
                 inst u_dst = Dst(rx <> w);
                 inst u_src = Src(tx <> u_dst.rx);
             }
@@ -7267,7 +8784,7 @@ mod tests {
             }
             module Leaf(bus: master SysIf, sel: in UInt<2>, arr: in Vec<UInt<8>, 4>) {
                 domain sys(bus_clk, bus_rst_n);
-                wire shifted: UInt<8> = arr[2'd1] << 3'd2;
+                shifted: UInt<8> = arr[2'd1] << 3'd2;
                 bus.data = shifted;
             }
             module Top(bus: master SysIf, sel: in UInt<2>, arr: in Vec<UInt<8>, 4>) {
@@ -7276,13 +8793,13 @@ mod tests {
         "#;
         let (design, diags) = elab_ok(ok_src, &HashMap::new(), None);
         assert!(diags.items().is_empty());
-        let conns: Vec<(&str, &str)> = design.modules[1].instances[0]
+        let conns: Vec<(&str, Option<&str>)> = design.modules[1].instances[0]
             .connections
             .iter()
-            .map(|c| (c.port_name.as_str(), c.signal.as_str()))
+            .map(|c| (c.port_name.as_str(), c.as_signal()))
             .collect();
-        assert!(conns.contains(&("bus_clk", "bus_clk")));
-        assert!(conns.contains(&("bus_rst_n", "bus_rst_n")));
+        assert!(conns.contains(&("bus_clk", Some("bus_clk"))));
+        assert!(conns.contains(&("bus_rst_n", Some("bus_rst_n"))));
 
         // Mismatched ResetKind in bundle <> emits E107
         let mismatch = elab_err_codes(
@@ -7315,6 +8832,386 @@ mod tests {
             &HashMap::new(),
         );
         assert!(cond_clk.contains(&"E101"), "got {cond_clk:?}");
+    }
+
+    // =========================================================================
+    // Stage 2 Feature Tests (Items 2, 3, 4, 5, 6, 8, 9, 10, 11, 12, 13)
+    // =========================================================================
+
+    #[test]
+    fn stage2_add_sub_width_extension_and_resize_trunc_round_sat() {
+        let src = r#"
+            module ArithMethods(
+                a: in UInt<8>,
+                b: in UInt<8>,
+                sa: in SInt<8>,
+                sb: in SInt<8>,
+                add_u: out UInt<9>,
+                sub_s: out SInt<9>,
+                zext_u: out UInt<12>,
+                sext_s: out SInt<12>,
+                res_low: out UInt<4>,
+                trunc_u: out UInt<4>,
+                rnd_u: out UInt<6>,
+                sat_s: out SInt<6>,
+            ) {
+                add_u = a + b;
+                sub_s = sa - sb;
+                zext_u = a.resize(12);
+                sext_s = sa.resize(12);
+                res_low = a.resize(4);
+                trunc_u = a.trunc(4);
+                rnd_u = a.round(6);
+                sat_s = sa.sat(6);
+            }
+        "#;
+        let (design, diags) = elab_ok(src, &HashMap::new(), None);
+        assert!(diags.items().is_empty());
+        let assigns = &design.modules[0].areas[0].assigns;
+        assert!(matches!(assigns[0].rhs.kind, ExprIrKind::AddExt { .. }));
+        assert_eq!(assigns[0].rhs.ty, ScalarType::UInt(9));
+        assert!(matches!(assigns[1].rhs.kind, ExprIrKind::SubExt { .. }));
+        assert_eq!(assigns[1].rhs.ty, ScalarType::SInt(9));
+        assert!(matches!(
+            assigns[2].rhs.kind,
+            ExprIrKind::Cast { kind: CastKind::Zext { from: 8, to: 12 }, .. }
+        ));
+        assert!(matches!(
+            assigns[3].rhs.kind,
+            ExprIrKind::Cast { kind: CastKind::Sext { from: 8, to: 12 }, .. }
+        ));
+        assert!(matches!(
+            assigns[4].rhs.kind,
+            ExprIrKind::Cast { kind: CastKind::ResizeLow { from: 8, to: 4 }, .. }
+        ));
+        assert!(matches!(
+            assigns[5].rhs.kind,
+            ExprIrKind::Cast { kind: CastKind::Trunc { to: 4 }, .. }
+        ));
+        assert!(matches!(
+            assigns[6].rhs.kind,
+            ExprIrKind::Cast { kind: CastKind::Round { from: 8, to: 6 }, .. }
+        ));
+        assert!(matches!(
+            assigns[7].rhs.kind,
+            ExprIrKind::Cast { kind: CastKind::Sat { from: 8, to: 6 }, .. }
+        ));
+
+        // Assigning `a + b` (UInt<9>) directly to UInt<8> must fail with E102
+        let overflow_w = elab_err_codes(
+            r#"
+            module BadAdd(a: in UInt<8>, b: in UInt<8>, y: out UInt<8>) {
+                y = a + b;
+            }
+            "#,
+            &HashMap::new(),
+        );
+        assert_eq!(overflow_w, vec!["E102"]);
+    }
+
+    #[test]
+    fn stage2_type_inferred_wires_and_as_reg_and_area_exports() {
+        let src = r#"
+            module InferAndArea(
+                clk: in Clock,
+                a: in UInt<8>,
+                b: in UInt<8>,
+                dout: out UInt<9>,
+                fwd_out: out UInt<9>,
+            ) {
+                domain sys(clk);
+
+                // Forward reference to explicit signal inside named area
+                fwd_out = stage_b.sum_b;
+
+                // Top-level inferred wire and inferred reg
+                top_sum = a + b; // inferred wire comment
+                pipe_q = top_sum.asReg(); // inferred reg comment
+
+                area stage_a {
+                    local_sum = pipe_q + 1;
+                }
+
+                area stage_b {
+                    sum_b: UInt<9> = stage_a.local_sum.trunc(9);
+                }
+
+                dout = stage_a.local_sum.trunc(9);
+            }
+        "#;
+        let (design, diags) = elab_ok(src, &HashMap::new(), None);
+        assert!(diags.items().is_empty());
+        let m = &design.modules[0];
+
+        let top_sum = m.find_signal("top_sum").unwrap();
+        assert_eq!(top_sum.ty, ScalarType::UInt(9));
+        assert!(matches!(top_sum.kind, SignalKind::Wire));
+        assert_eq!(top_sum.trailing_comment.as_deref(), Some("inferred wire comment"));
+
+        let pipe_q = m.find_signal("pipe_q").unwrap();
+        assert_eq!(pipe_q.ty, ScalarType::UInt(9));
+        assert!(matches!(pipe_q.kind, SignalKind::Reg { ref domain, init: None } if domain == "sys"));
+        assert_eq!(pipe_q.trailing_comment.as_deref(), Some("inferred reg comment"));
+
+        let local_sum = m.find_signal("stage_a_local_sum").unwrap();
+        assert_eq!(local_sum.ty, ScalarType::UInt(10));
+        assert_eq!(local_sum.area.as_deref(), Some("stage_a"));
+
+        // Must pass static analysis cleanly (zero undriven / multi-driver errors)
+        assert!(analyze_codes(src).is_empty());
+
+        // Ambiguous unsized literal in inferred wire emits E104
+        assert_eq!(
+            elab_err_codes("module M() { x = 0; }", &HashMap::new()),
+            vec!["E104"]
+        );
+    }
+
+    #[test]
+    fn stage2_direct_inst_expr_binding_and_comments_and_analysis() {
+        let src = r#"
+            module Pass(
+                din: in UInt<9>,
+                dout: out UInt<9>,
+            ) {
+                dout = din;
+            }
+
+            module Top(
+                a: in UInt<8>, // input a
+                b: in UInt<8>,
+                y1: out UInt<9>,
+                y2: out UInt<9>,
+            ) {
+                inst u1 = Pass(
+                    // inline expr binding
+                    din = a + b, // sum input
+                    dout = y1,
+                    // trailing body note
+                ); // inst comment
+
+                inst u2 = Pass(dout = y2);
+                u2.din = a + 1; // post-inst expr binding
+            }
+        "#;
+        let (design, diags) = elab_ok(src, &HashMap::new(), None);
+        assert!(diags.items().is_empty());
+        let top = &design.modules[1];
+
+        // Port trailing comment
+        assert_eq!(top.find_port("a").unwrap().trailing_comment.as_deref(), Some("input a"));
+
+        // ZERO intermediate wires `u1_din` or `u2_din`!
+        assert!(top.find_signal("u1_din").is_none());
+        assert!(top.find_signal("u2_din").is_none());
+
+        let u1 = &top.instances[0];
+        assert_eq!(u1.trailing_body_comments, vec!["trailing body note"]);
+        assert_eq!(u1.trailing_comment.as_deref(), Some("inst comment"));
+        assert!(matches!(u1.connections[0].rhs, InstConnRhs::Expr(_)));
+        assert_eq!(u1.connections[0].comments, vec!["inline expr binding"]);
+        assert_eq!(u1.connections[0].trailing_comment.as_deref(), Some("sum input"));
+
+        let u2 = &top.instances[1];
+        assert!(matches!(u2.connections[0].rhs, InstConnRhs::Expr(_)));
+        assert_eq!(u2.connections[0].trailing_comment.as_deref(), Some("post-inst expr binding"));
+
+        assert!(analyze_codes(src).is_empty());
+
+        // Combinational loop through direct `InstConnRhs::Expr` is caught by `comb_loop` (E401)!
+        let loop_src = r#"
+            module Pass(din: in UInt<8>, dout: out UInt<8>) { dout = din; }
+            module Top(y: out UInt<8>) {
+                inst u = Pass(din = (y + 1).trunc(8), dout = y);
+            }
+        "#;
+        assert_eq!(analyze_codes(loop_src), vec!["E401"]);
+
+        // CDC through direct `InstConnRhs::Expr` is caught by `cdc` (E501)!
+        let cdc_src = r#"
+            module Pass(din: in UInt<8>, dout: out UInt<8>) { dout = din; }
+            module Top(clk_a: in Clock, clk_b: in Clock, d: in UInt<8>, q: out UInt<8>) {
+                domain a(clk_a);
+                domain b(clk_b);
+                on a { ra: UInt<8> next(d); }
+                mid: UInt<8>;
+                inst u = Pass(din = (ra + 1).trunc(8), dout = mid);
+                on b {
+                    rb: UInt<8> next(mid);
+                }
+                q = rb;
+            }
+        "#;
+        assert_eq!(analyze_codes(cdc_src), vec!["E501"]);
+    }
+
+    #[test]
+    fn stage2_set_when_clear_when_and_top_level_2b_grouping() {
+        let src = r#"
+            module Top2B(
+                clk: in Clock,
+                rst_n: in Reset(async, low),
+                en: in Bool,
+                clr: in Bool,
+                go: in Bool,
+                y: out UInt<8>,
+                q1: out Bool,
+                q2: out Bool,
+                q3: out UInt<4>,
+            ) {
+                domain sys(clk, rst_n);
+                v1: Bool init(false);
+                v2: Bool init(false);
+                mask: UInt<4> init(0);
+
+                // Consecutive top-level if blocks on same reg -> ONE SeqBlockIr (no E201)
+                if en {
+                    v1 = true;
+                }
+                if clr {
+                    v1 = false;
+                }
+
+                // Standalone & chained setWhen / clearWhen -> ONE SeqBlockIr per reg
+                v2.setWhen(en);
+                v2.clearWhen(clr);
+
+                mask.setWhen(go).clearWhen(clr);
+
+                // Top-level default + override -> ONE CombBlockIr (no E201, no E302)
+                y = 0;
+                if en {
+                    y = 1;
+                }
+
+                q1 = v1;
+                q2 = v2;
+                q3 = mask;
+            }
+        "#;
+        let (design, diags) = elab_ok(src, &HashMap::new(), None);
+        assert!(diags.items().is_empty());
+        assert!(analyze_codes(src).is_empty());
+
+        let m = &design.modules[0];
+        let seq_blocks: Vec<_> = m.areas.iter().flat_map(|a| a.seq_blocks.iter()).collect();
+        // 3 separate SeqBlockIrs: one for `v1`, one for `v2`, one for `mask`
+        assert_eq!(seq_blocks.len(), 3);
+        assert_eq!(seq_blocks[0].stmts.len(), 2);
+        assert_eq!(seq_blocks[1].stmts.len(), 2);
+        assert_eq!(seq_blocks[2].stmts.len(), 2);
+
+        let comb_blocks: Vec<_> = m.areas.iter().flat_map(|a| a.comb_blocks.iter()).collect();
+        // 1 CombBlockIr for `y`
+        assert_eq!(comb_blocks.len(), 1);
+        assert_eq!(comb_blocks[0].stmts.len(), 2);
+        assert!(m.find_port("y").unwrap().is_comb_reg);
+
+        // `setWhen` on SInt is rejected with E106
+        let bad_set = elab_err_codes(
+            r#"
+            module Bad(clk: in Clock, en: in Bool) {
+                domain sys(clk);
+                s: SInt<8> asReg();
+                s.setWhen(en);
+            }
+            "#,
+            &HashMap::new(),
+        );
+        assert_eq!(bad_set, vec!["E106"]);
+
+        // Parameter name collision & keyword check in `analyze::names` (E605 / E606)
+        let kw_param = r#"
+            module Bad<wire: usize = 8>(a: in UInt<wire>, y: out UInt<wire>) {
+                y = a;
+            }
+        "#;
+        assert_eq!(analyze_codes(kw_param), vec!["E605"]);
+
+        let dup_param = r#"
+            module Bad<W: usize = 8>(W: in UInt<W>, y: out UInt<W>) {
+                y = W;
+            }
+        "#;
+        assert_eq!(analyze_codes(dup_param), vec!["E606"]);
+    }
+
+    #[test]
+    fn stage2_edge_cases_demote_post_inst_area_bundle_and_e201_conflicts() {
+        // 1. Post-inst default + conditional override demotes cleanly to wire + CombBlockIr
+        let demote_src = r#"
+            module Sub(a: in UInt<8>, b: out UInt<8>) { b = a; }
+            module Top(en: in Bool, y: out UInt<8>) {
+                inst u = Sub(b = y);
+                u.a = 0;
+                if en {
+                    u.a = 1;
+                }
+            }
+        "#;
+        let (design, diags) = elab_ok(demote_src, &HashMap::new(), None);
+        assert!(diags.items().is_empty());
+        assert!(analyze_codes(demote_src).is_empty());
+        let top = &design.modules[1];
+        assert!(top.find_signal("u_a").is_some());
+        assert!(top.find_signal("u_a").unwrap().is_comb_reg);
+        assert_eq!(top.areas.iter().flat_map(|a| &a.comb_blocks).count(), 1);
+
+        // 2. Unrolled area export `tap_0.prod` + bundle export `blk.hs.valid`
+        let area_exp_src = r#"
+            bundle Hs { valid: out Bool, ready: in Bool }
+            module Top(en: in Bool, rdy: in Bool, out_v: out Bool, out_p: out UInt<8>) {
+                for i in 0..2 {
+                    area tap {
+                        prod: UInt<8> = i;
+                    }
+                }
+                area blk {
+                    hs: Hs;
+                    hs.valid = en;
+                    hs.ready = rdy;
+                }
+                out_v = blk.hs.valid;
+                out_p = tap_1.prod;
+            }
+        "#;
+        assert!(analyze_codes(area_exp_src).is_empty());
+
+        // 3. Single non-default instantiation of parameterizable module keeps canonical defaults
+        let non_def_src = r#"
+            module Scaled<W: usize = 8, LIMIT: usize = 50>(
+                din: in UInt<W>,
+                hit: out Bool,
+            ) {
+                hit = (din == LIMIT);
+            }
+            module Top(x: in UInt<16>, hit: out Bool) {
+                inst u = Scaled<16, 500>(din = x, hit = hit);
+            }
+        "#;
+        let (nd_design, _) = elab_ok(non_def_src, &HashMap::new(), None);
+        assert_eq!(nd_design.modules[0].name, "Scaled");
+        assert_eq!(nd_design.modules[0].params[0].default_val, 8);
+        assert_eq!(nd_design.modules[0].params[1].default_val, 50);
+        assert_eq!(
+            nd_design.modules[1].instances[0].param_args,
+            vec![("W".to_string(), 16), ("LIMIT".to_string(), 500)]
+        );
+
+        // 4. Cross-area, area-vs-top, and next-vs-assign still emit E201
+        let conflicts = r#"
+            module Bad(clk: in Clock, a: in UInt<8>, b: in UInt<8>, x: out UInt<8>, y: out UInt<8>, z: out UInt<8>) {
+                domain sys(clk);
+                area a1 { x = a; }
+                area a2 { x = b; }
+                area a3 { y = a; }
+                y = b;
+                r: UInt<8> next(a);
+                r = b;
+                z = r;
+            }
+        "#;
+        assert_eq!(analyze_codes(conflicts), vec!["E201", "E201", "E201"]);
     }
 }
 
