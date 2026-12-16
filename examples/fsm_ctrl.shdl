@@ -1,0 +1,81 @@
+// 枚举状态机控制路径示例（演示 enum localparam、穷尽 match 与默认覆盖组合逻辑）
+// Enum FSM controller with exhaustive match and combinational default-override outputs
+
+// 控制器状态编码
+enum FsmState : UInt<2> {
+    Idle  = 0,
+    Run   = 1,
+    Drain = 2,
+    Done  = 3,
+}
+
+// 数据流主控状态机
+module FsmCtrl(
+    // 系统时钟
+    clk:   in  Clock,
+    // 异步低有效复位
+    rst_n: in  Reset(async, low),
+    // 启动脉冲
+    start: in  Bool,
+    // 缓冲排空标志
+    empty: in  Bool,
+    // 完成应答信号
+    ack:   in  Bool,
+    // 忙状态输出
+    busy:  out Bool,
+    // 排空刷新输出
+    flush: out Bool,
+    // 完成标志输出
+    done:  out Bool,
+) {
+    domain sys(clk, rst_n);
+
+    // 当前状态寄存器
+    reg state: FsmState init(FsmState::Idle);
+
+    // 状态转移时序逻辑
+    area state_reg {
+        match state {
+            FsmState::Idle => {
+                if start {
+                    state = FsmState::Run;
+                }
+            }
+            FsmState::Run => {
+                if empty {
+                    state = FsmState::Drain;
+                }
+            }
+            FsmState::Drain => {
+                state = FsmState::Done;
+            }
+            FsmState::Done => {
+                if ack {
+                    state = FsmState::Idle;
+                }
+            }
+        }
+    }
+
+    // 组合输出译码（先赋默认值再按状态覆盖，杜绝 Latch）
+    area out_logic {
+        busy  = false;
+        flush = false;
+        done  = false;
+        match state {
+            FsmState::Idle => {
+                busy = false;
+            }
+            FsmState::Run => {
+                busy = true;
+            }
+            FsmState::Drain => {
+                busy  = true;
+                flush = true;
+            }
+            FsmState::Done => {
+                done = true;
+            }
+        }
+    }
+}

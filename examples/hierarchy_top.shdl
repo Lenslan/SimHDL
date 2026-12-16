@@ -1,0 +1,38 @@
+// 多层级子模块例化与双参数特化顶层示例（演示多文件 import 与 <> 整包连线）
+// Hierarchical top module instantiating two distinct AccCounter specializations
+import "./handshake.shdl";
+import "./acc_counter.shdl";
+
+// 双通道累加器顶层集成模块
+module HierarchyTop(
+    clk:        in     Clock,// 全局系统时钟
+    rst_n:      in     Reset(async, low),// 全局异步低有效复位
+    // 8-bit 通道使能与输入
+    en_narrow:  in     Bool,
+    din_narrow: in     UInt<8>,
+    // 16-bit 通道使能与输入
+    en_wide:    in     Bool,
+    din_wide:   in     UInt<16>,
+    // 8-bit 通道握手输出接口
+    tx_narrow:  master Handshake<8>,
+    // 16-bit 通道握手输出接口
+    tx_wide:    master Handshake<16>,
+) {
+    // 窄位宽累加通道实例（WIDTH = 8, MAX_VAL = 100）
+    inst u_acc_narrow = AccCounter<8, 100>(
+        clk   = clk,
+        rst_n = rst_n,
+        en    = en_narrow,
+        din   = din_narrow,
+        tx    <> tx_narrow,
+    );
+
+    // 宽位宽累加通道实例（WIDTH = 16, MAX_VAL = 255）
+    inst u_acc_wide = AccCounter<16, 255>(
+        clk   = clk,
+        rst_n = rst_n,
+        en    = en_wide,
+        din   = din_wide,
+        tx    <> tx_wide,
+    );
+}

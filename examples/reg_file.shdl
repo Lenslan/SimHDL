@@ -1,0 +1,35 @@
+// 参数化同步写、组合读寄存器堆示例（演示内部标量 Vec 原生二维数组与逐项复位）
+// Parameterized register file using native Verilog-2001 2D array
+
+// 参数化单写单读寄存器堆
+module RegFile<WIDTH: usize = 16, DEPTH: usize = 8>(
+    // 系统时钟
+    clk:   in  Clock,
+    // 异步低有效复位
+    rst_n: in  Reset(async, low),
+    // 写使能信号
+    we:    in  Bool,
+    // 写地址
+    waddr: in  UInt<clog2(DEPTH)>,
+    // 写数据
+    wdata: in  UInt<WIDTH>,
+    // 读地址
+    raddr: in  UInt<clog2(DEPTH)>,
+    // 组合读数据输出
+    rdata: out UInt<WIDTH>,
+) {
+    domain sys(clk, rst_n);
+
+    // 寄存器存储阵列
+    reg mem: Vec<UInt<WIDTH>, DEPTH> init(0);
+
+    // 同步写端口控制
+    area write_port {
+        if we {
+            mem[waddr] = wdata;
+        }
+    }
+
+    // 组合读端口
+    rdata = mem[raddr];
+}

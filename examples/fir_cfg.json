@@ -1,0 +1,5 @@
+{
+  "enable_pipe": true,
+  "data_width": 8,
+  "coeffs": [4, -12, 19, -7]
+}

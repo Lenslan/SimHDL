@@ -1,0 +1,50 @@
+// 握手累加计数器示例（演示 Bundle master、具名/匿名 area 与注释直通）
+// Handshake accumulator counter example
+import "./handshake.shdl";
+
+// 参数化握手累加计数器模块
+module AccCounter<WIDTH: usize = 8, MAX_VAL: usize = 100>(
+    // 系统时钟
+    clk:   in Clock,
+    // 异步低有效复位
+    rst_n: in Reset(async, low),
+    // 累加使能信号
+    en:    in Bool,
+    // 输入增量数据
+    din:   in UInt<WIDTH>,
+    // 下游握手输出接口
+    tx:    master Handshake<WIDTH>,
+) {
+    domain sys(clk, rst_n);
+
+    // 累加值寄存器
+    reg acc:     UInt<WIDTH> init(0);
+    // 输出数据有效标志
+    reg valid_q: Bool init(false);
+
+    // 累加器主控逻辑
+    area acc_ctrl {
+        wire is_max: Bool = (acc == MAX_VAL);
+        // 使能有效时执行回绕清零或累加
+        if en {
+            if is_max {
+                acc = 0;
+            } else {
+                acc = acc + din;
+            }
+        }
+    }
+
+    // 握手有效标志控制
+    area {
+        if en {
+            valid_q = true;
+        } else if tx.ready {
+            valid_q = false;
+        }
+    }
+
+    // 输出端口连续赋值绑定
+    tx.valid = valid_q;
+    tx.data  = acc;
+}
